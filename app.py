@@ -841,6 +841,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
         try:
+            if path.startswith("/api/") and not self.secure():
+                return
             if path == "/api/meta":
                 return self.reply(200, {"desktop_mode": DESKTOP_MODE})
             if path == "/api/flows":

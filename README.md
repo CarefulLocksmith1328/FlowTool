@@ -50,7 +50,7 @@ Die Beschreibung wird an den gewählten API-Anbieter übertragen. API-Schlüssel
 
 ## Sicherheit und Grenzen
 
-Die App bindet nur an `127.0.0.1`; die Oberfläche verwendet einen kurzlebigen Sitzungsschlüssel für ihre API. Webhooks verwenden eigene Token. Setze keine fremden Flows unbesehen in Gang: Skript-, Git- und Docker-Knoten können Dateien verändern. Schlüssel aus „Verbindungen“ bleiben bis zum Server-Neustart im Prozessspeicher; sie werden nicht in die Datenbank geschrieben. Verwende für HTTP-Zugangsdaten `{{env.NAME}}`, statt sie direkt in Felder zu schreiben. Exportierte Flows enthalten Konfiguration und Webhook-Token, daher Exporte vertraulich behandeln.
+Die App bindet nur an `127.0.0.1`; alle API-Aufrufe außer Webhooks benötigen einen kurzlebigen Sitzungsschlüssel und prüfen bei vorhandenem `Origin`-Header den Ursprung. Webhooks verwenden eigene Token. Setze keine fremden Flows unbesehen in Gang: Skript-, Git- und Docker-Knoten können Dateien verändern. Schlüssel aus „Verbindungen“ bleiben bis zum Server-Neustart im Prozessspeicher; sie werden nicht in die Datenbank geschrieben. Verwende für HTTP-Zugangsdaten `{{env.NAME}}`, statt sie direkt in Felder zu schreiben. Exportierte Flows enthalten Konfiguration und Webhook-Token, daher Exporte vertraulich behandeln.
 
 Dies ist ein funktionsfähiger lokaler Stand mit Orchestrierungskern (Parallelität, Retry, Fehler-Pfade, Subflows, Cron, Versionierung), **keine vollständige n8n-Nachbildung**. Es fehlen unter anderem der große Connector-Katalog, OAuth, Secret-Vault, kollaborative Rollen, Distributed Worker und eine produktionsreife externe Queue. Für eine öffentliche Bereitstellung ist die App nicht ausgelegt. KI-Entwürfe können Fehler enthalten und sollten vor der Ausführung geprüft werden.
 

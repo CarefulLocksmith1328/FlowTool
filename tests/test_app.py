@@ -156,6 +156,12 @@ class LocalFlowTests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as rejection:
                 urllib.request.urlopen(request)
             self.assertEqual(rejection.exception.code, 403)
+            for read_path in ("/api/flows", "/api/meta", "/api/connections", "/api/runs/abc"):
+                with self.assertRaises(urllib.error.HTTPError) as rejection:
+                    urllib.request.urlopen(base + read_path)
+                self.assertEqual(rejection.exception.code, 403, read_path)
+            with urllib.request.urlopen(urllib.request.Request(base + "/api/flows", headers={"X-Flow-Token": app.TOKEN})) as response:
+                self.assertEqual(response.status, 200)
             request = urllib.request.Request(base + f"/api/webhook/{flow['id']}/test-secret-123", data=b'{"score":8,"name":"Test"}', headers={"Content-Type": "application/json"}, method="POST")
             with urllib.request.urlopen(request) as response:
                 self.assertEqual(response.status, 202)
