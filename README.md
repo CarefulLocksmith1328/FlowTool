@@ -9,7 +9,7 @@ Ein lokal laufender visueller Flow-Editor für Automationen, ChatGPT, Claude, Gi
 2. `start-windows.bat` doppelklicken (nutzt `py -3` oder `python`). Danach `http://127.0.0.1:8765` im Browser öffnen.
 3. Daten liegen im lokalen Ordner `data/` neben der App.
 
-**Variante B – installierbare App ohne Python (exe):** Die Datei `FlowTool-Windows.zip` im Ordner `downloads/` stammt noch aus einer älteren Version. Für einen aktuellen Stand auf einem Windows-Rechner `python -m pip install -r requirements-build.txt` und danach `python build_windows.py` ausführen (erzeugt eine neue `downloads/FlowTool-Windows.zip`). Danach wie bisher: ZIP entpacken, `Install-FlowTool.cmd` doppelklicken — installiert ohne Administratorrechte unter `%LOCALAPPDATA%\Programs\FlowTool` mit Verknüpfungen, FlowTool starten, **FlowTool beenden** in der Seitenleiste schließt den Server. Eigene Flows liegen dauerhaft unter `%LOCALAPPDATA%\FlowTool\flows.db`. Python-Skript-Knoten benötigen ein separat installiertes Python; Git, Docker und JavaScript benötigen ihre jeweiligen Programme.
+**Variante B – installierbare App ohne Python (exe):** Die alte exe-ZIP liegt als veralteter Stand unter [`downloads/legacy/FlowTool-Windows.zip`](downloads/legacy/FlowTool-Windows.zip) — nicht weitergeben. Welche Datei weitergeben: siehe [`downloads/README.md`](downloads/README.md). Für einen aktuellen exe-Stand auf einem Windows-Rechner Für einen aktuellen Stand auf einem Windows-Rechner `python -m pip install -r requirements-build.txt` und danach `python build_windows.py` ausführen (erzeugt eine neue `downloads/FlowTool-Windows.zip`). Danach wie bisher: ZIP entpacken, `Install-FlowTool.cmd` doppelklicken — installiert ohne Administratorrechte unter `%LOCALAPPDATA%\Programs\FlowTool` mit Verknüpfungen, FlowTool starten, **FlowTool beenden** in der Seitenleiste schließt den Server. Eigene Flows liegen dauerhaft unter `%LOCALAPPDATA%\FlowTool\flows.db`. Python-Skript-Knoten benötigen ein separat installiertes Python; Git, Docker und JavaScript benötigen ihre jeweiligen Programme.
 
 Das portable Paket (Variante A) kann auf jedem OS gebaut werden: `python build_portable.py`.
 
@@ -63,7 +63,9 @@ Dies ist ein funktionsfähiger lokaler Stand mit Orchestrierungskern (Parallelit
 
 ## Windows-Paket selbst bauen
 
-Auf einem Windows-Rechner mit Python 3.10+ `python -m pip install -r requirements-build.txt` und danach `python build_windows.py` ausführen. Das Ergebnis liegt unter `downloads/FlowTool-Windows.zip`. PyInstaller bündelt Python, den lokalen Server und die Weboberfläche.
+Portable ZIP auf jedem OS (Ergebnis `downloads/FlowTool-Windows-Portable.zip`): `python build_portable.py`.
+
+Exe-Variante: Auf einem Windows-Rechner mit Python 3.10+ `python -m pip install -r requirements-build.txt` und danach `python build_windows.py` ausführen. Das Ergebnis liegt unter `downloads/FlowTool-Windows.zip`. PyInstaller bündelt Python, den lokalen Server und die Weboberfläche.
 
 ## Struktur
 
