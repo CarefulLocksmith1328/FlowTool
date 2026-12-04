@@ -40,6 +40,7 @@ MAX_CONCURRENT_RUNS = 4
 MAX_PARALLEL_NODES = 8
 SUBFLOW_MAX_DEPTH = 5
 MAX_VERSIONS = 50
+MAX_STEP_CHARS = 100_000
 EXPR = re.compile(r"{{\s*([^{}]+?)\s*}}")
 NODE_TYPES = {"manual", "webhook", "schedule", "text", "set", "condition", "http", "llm", "script", "github", "docker", "delay", "subflow", "output"}
 FLOW_DRAFT_SCHEMA = {
@@ -550,13 +551,15 @@ def execute_node(node, value, context):
         except (ValueError, TypeError):
             timeout = 60
         status, steps, outputs, error = run_steps(target, None, sub_payload, depth=depth + 1, deadline=time.monotonic() + timeout)
+        if status == "error":
+            raise RuntimeError(error or "Subflow fehlgeschlagen")
         final = None
         for node in target["nodes"]:
             if node["type"] == "output" and node["id"] in outputs:
                 final = outputs[node["id"]]
         if final is None and steps:
             final = steps[-1].get("output")
-        return {"status": status, "output": final, "steps": len(steps), "error": error}
+        return {"status": status, "output": final, "steps": len(steps)}
     raise ValueError("Knotentyp nicht unterstützt")
 
 
@@ -620,10 +623,25 @@ def run_steps(flow, trigger_id, payload, depth=0, deadline=None, progress=None, 
     lock = threading.Lock()
     unhandled = []
 
+    def clip(value):
+        text = json.dumps(value, ensure_ascii=False, default=str)
+        if len(text) <= MAX_STEP_CHARS:
+            return value
+        return text[:MAX_STEP_CHARS] + f" … (gekürzt, {len(text)} Zeichen)"
+
+    last_progress = [0.0]
+
     def record(step):
+        step = dict(step)
+        if "output" in step:
+            step["output"] = clip(step["output"])
+        if "error" in step:
+            step["error"] = clip(step["error"])
         with lock:
             steps.append(step)
-        if progress:
+        moment = time.monotonic()
+        if progress and moment - last_progress[0] >= 0.5:
+            last_progress[0] = moment
             progress("running", steps, None)
 
     def inputs_for(node_id):
