@@ -427,7 +427,14 @@ def execute_node(node, value, context):
             raise ValueError("Unbekannter Vergleich")
         return {"match": bool(conditions[operator]()), "value": value}
     if kind == "delay":
-        time.sleep(min(max(float(cfg.get("seconds", 1)), 0), 60))
+        remaining = min(max(float(cfg.get("seconds", 1)), 0), 60)
+        cancelled = context.get("_is_cancelled")
+        while remaining > 0:
+            if callable(cancelled) and cancelled():
+                raise Cancelled()
+            step = min(remaining, 0.2)
+            time.sleep(step)
+            remaining -= step
         return value
     if kind == "http":
         headers = parse_json_field(cfg.get("headers"), {})
@@ -628,7 +635,7 @@ def run_steps(flow, trigger_id, payload, depth=0, deadline=None, progress=None, 
         node = nodes[node_id]
         ins = inputs_for(node_id)
         value = payload if node_id == trigger_id else (ins[0] if len(ins) == 1 else ins)
-        context = {"input": value, "trigger": payload, "nodes": outputs, "env": dict(os.environ), "_depth": depth}
+        context = {"input": value, "trigger": payload, "nodes": outputs, "env": dict(os.environ), "_depth": depth, "_is_cancelled": (lambda: bool(run_id and is_cancelled(run_id))) if run_id else None}
         cfg = node.get("config", {})
         try:
             attempts = 1 + min(max(int(float(cfg.get("retry") or 0)), 0), 10)
@@ -644,15 +651,15 @@ def run_steps(flow, trigger_id, payload, depth=0, deadline=None, progress=None, 
                 raise Cancelled()
             try:
                 result = jsonable(execute_node(node, value, context))
-                return node_id, node, value, stamp, {"status": "success", "output": result, "attempts": attempt + 1}, None
+                return node_id, node, value, stamp, {"status": "success", "output": result, "attempts": attempt + 1}, None, attempt + 1
             except Cancelled:
                 raise
             except Exception as error:
                 if attempt + 1 < attempts:
                     time.sleep(min(delay * (2 ** attempt), 60))
                 else:
-                    return node_id, node, value, stamp, None, error
-        return node_id, node, value, stamp, None, RuntimeError("unbekannter Fehler")
+                    return node_id, node, value, stamp, None, error, attempt + 1
+        return node_id, node, value, stamp, None, RuntimeError("unbekannter Fehler"), attempts
 
     while active:
         if run_id and is_cancelled(run_id):
@@ -671,7 +678,7 @@ def run_steps(flow, trigger_id, payload, depth=0, deadline=None, progress=None, 
             break
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(MAX_PARALLEL_NODES, len(ready))) as pool:
             results = list(pool.map(run_one, ready))
-        for node_id, node, value, stamp, ok, err in results:
+        for node_id, node, value, stamp, ok, err, attempts in results:
             if ok is not None:
                 outputs[node_id] = ok["output"]
                 record({"node": node_id, "name": node.get("name", node["type"]), "status": "success", "output": ok["output"], "attempts": ok["attempts"], "at": stamp})
@@ -681,7 +688,7 @@ def run_steps(flow, trigger_id, payload, depth=0, deadline=None, progress=None, 
             else:
                 on_error = str(node.get("config", {}).get("on_error") or "stop")
                 error_edges = [e for e in outgoing[node_id] if e.get("branch") == "error"]
-                step = {"node": node_id, "name": node.get("name", node["type"]), "status": "error", "error": str(err), "at": stamp}
+                step = {"node": node_id, "name": node.get("name", node["type"]), "status": "error", "error": str(err), "attempts": attempts, "at": stamp}
                 if on_error == "continue":
                     outputs[node_id] = {"error": str(err), "input": value}
                     step["handled"] = True
