@@ -41,6 +41,8 @@ MAX_PARALLEL_NODES = 8
 SUBFLOW_MAX_DEPTH = 5
 MAX_VERSIONS = 50
 MAX_STEP_CHARS = 100_000
+UI_CREDENTIALS = set()
+ENV_PREFIX = "FLOW_"
 EXPR = re.compile(r"{{\s*([^{}]+?)\s*}}")
 NODE_TYPES = {"manual", "webhook", "schedule", "text", "set", "condition", "http", "llm", "script", "github", "docker", "delay", "subflow", "output"}
 FLOW_DRAFT_SCHEMA = {
@@ -62,6 +64,15 @@ FLOW_DRAFT_SCHEMA = {
     "required": ["name", "notes", "nodes", "edges"],
 }
 FLOW_ASSISTANT_INSTRUCTIONS = """Erstelle einen ausführbaren Entwurf für Local Flow Studio als JSON. Beginne mit genau einem Startknoten (normalerweise manual). Verwende nur unterstützte Typen: manual, webhook, schedule, text, set, condition, http, llm, script, github, docker, delay, subflow, output. Jeder Knoten erhält eine kurze eindeutige ID, einen verständlichen Namen und config_json als JSON-Objekt im String. Verbinde die Knoten zu einem gerichteten azyklischen Graphen. Verwende bei Bedingungs-Ausgängen branch true oder false, sonst true. Konfiguration: text {\"value\":\"...\"}; set {\"value\":\"{\\\"feld\\\":\\\"wert\\\"}\"}; condition {\"left\":\"{{input.feld}}\",\"operator\":\"equals\",\"right\":\"...\"}; http {\"url\":\"https://...\",\"method\":\"GET\"}; llm {\"provider\":\"openai\" oder \"anthropic\",\"prompt\":\"{{input.text}}\"}; output {}. Für fehlende Details nutze Platzhalter und erkläre sie in notes. Keine echten Geheimnisse in die Konfiguration schreiben. Erzeuge keine Ausführung; der Nutzer prüft den Entwurf vor dem Speichern und Starten."""
+
+
+def env_allowed(name):
+    """Nur FLOW_*-Variablen und in der UI gesetzte Schlüssel sind für Flows lesbar."""
+    return str(name).startswith(ENV_PREFIX) or name in UI_CREDENTIALS
+
+
+def flow_env():
+    return {k: v for k, v in os.environ.items() if env_allowed(k)}
 
 
 def now():
@@ -463,6 +474,8 @@ def execute_node(node, value, context):
         if not base.startswith(("http://", "https://")):
             raise ValueError("Ungültige LLM-Basis-URL")
         variable = str(cfg.get("key_env") or default_key)
+        if variable != default_key and not env_allowed(variable):
+            raise ValueError(f"key_env {variable} ist nicht freigegeben (nur FLOW_* oder in der UI gesetzte Schlüssel)")
         key = os.getenv(variable, "")
         if provider != "openai" and not key:
             raise ValueError(f"API-Schlüssel fehlt: {variable} unter Verbindungen setzen")
@@ -564,7 +577,7 @@ def execute_node(node, value, context):
 
 
 class Cancelled(Exception):
-    pass
+    steps = ()
 
 
 RUN_SEM = threading.Semaphore(MAX_CONCURRENT_RUNS)
@@ -611,14 +624,15 @@ def edge_fires(edge, src_type, out, failed):
     return True
 
 
-def run_steps(flow, trigger_id, payload, depth=0, deadline=None, progress=None, run_id=None):
+def run_steps(flow, trigger_id, payload, depth=0, deadline=None, progress=None, run_id=None, steps_out=None):
     if trigger_id is None:
         trigger_id = next((n["id"] for n in flow["nodes"] if n["type"] in ("manual", "webhook", "schedule")), None)
     if trigger_id is None:
         raise ValueError("Füge zuerst einen Startknoten hinzu")
     nodes, incoming, outgoing, order = flow_order(flow)
     rank = {node_id: i for i, node_id in enumerate(order)}
-    outputs, failed, steps = {}, {}, []
+    outputs, failed = {}, {}
+    steps = steps_out if steps_out is not None else []
     active = {trigger_id}
     lock = threading.Lock()
     unhandled = []
@@ -658,7 +672,7 @@ def run_steps(flow, trigger_id, payload, depth=0, deadline=None, progress=None, 
         node = nodes[node_id]
         ins = inputs_for(node_id)
         value = payload if node_id == trigger_id else (ins[0] if len(ins) == 1 else ins)
-        context = {"input": value, "trigger": payload, "nodes": outputs, "env": dict(os.environ), "_depth": depth, "_is_cancelled": (lambda: bool(run_id and is_cancelled(run_id))) if run_id else None}
+        context = {"input": value, "trigger": payload, "nodes": outputs, "env": flow_env(), "_depth": depth, "_is_cancelled": (lambda: bool(run_id and is_cancelled(run_id))) if run_id else None}
         cfg = node.get("config", {})
         try:
             attempts = 1 + min(max(int(float(cfg.get("retry") or 0)), 0), 10)
@@ -752,12 +766,28 @@ def run_flow(flow, run_id, trigger_id, payload):
         if is_cancelled(run_id):
             update_run(run_id, "cancelled", [], "Abgebrochen", finish=True)
             return
+        collected = []
         try:
-            status, steps, outputs, error = run_steps(flow, trigger_id, payload, progress=lambda s, st, e: update_run(run_id, s, st, e), run_id=run_id)
+            status, steps, outputs, error = run_steps(flow, trigger_id, payload, progress=lambda s, st, e: update_run(run_id, s, st, e), run_id=run_id, steps_out=collected)
+            update_run(run_id, status, steps, error, finish=True, result=compute_result(flow, outputs, steps))
         except Cancelled:
-            update_run(run_id, "cancelled", [], "Abgebrochen", finish=True)
-            return
-        update_run(run_id, status, steps, error, finish=True, result=compute_result(flow, outputs, steps))
+            update_run(run_id, "cancelled", collected, "Abgebrochen", finish=True)
+        except Exception as error:
+            traceback.print_exc()
+            try:
+                update_run(run_id, "error", collected, f"Interner Fehler: {error}", finish=True)
+            except Exception:
+                traceback.print_exc()
+        finally:
+            with CANCEL_LOCK:
+                CANCELLED.discard(run_id)
+
+
+def reap_orphaned_runs():
+    """Läufe, die beim Serverende noch queued/running waren, können nie mehr fertig werden."""
+    with database() as db:
+        cur = db.execute("UPDATE runs SET status='error', error=?, finished=? WHERE status IN ('queued','running')", ("Server wurde während des Laufs beendet", now()))
+        return cur.rowcount
 
 
 def start_run(flow, trigger_type="manual", payload=None, trigger_id=None):
@@ -851,12 +881,18 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("Anfrage zu groß")
         return json.loads(self.rfile.read(size) or b"{}")
 
+    def host_ok(self):
+        if self.headers.get("Host", "").lower() not in {f"{h}:{self.server.server_port}" for h in (HOST, "localhost")}:
+            self.reply(403, {"error": "Ungültiger Host"})
+            return False
+        return True
+
     def secure(self):
         origin = self.headers.get("Origin", "")
         if origin and origin != f"http://{HOST}:{self.server.server_port}":
             self.reply(403, {"error": "Fremder Ursprung"})
             return False
-        if self.headers.get("X-Flow-Token") != TOKEN:
+        if not secrets.compare_digest(self.headers.get("X-Flow-Token", "").encode("utf-8", "replace"), TOKEN.encode()):
             self.reply(403, {"error": "Sitzungsschlüssel fehlt"})
             return False
         return True
@@ -864,6 +900,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
         try:
+            if not self.host_ok():
+                return
             if path.startswith("/api/") and not self.secure():
                 return
             if path == "/api/meta":
@@ -909,6 +947,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
         try:
+            if not path.startswith("/api/webhook/") and not self.host_ok():
+                return
             if path.startswith("/api/webhook/"):
                 parts = path.split("/")
                 if len(parts) != 5:
@@ -945,7 +985,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Unbekannter Knotentyp")
                 node = {"id": "test", "type": node["type"], "name": str(node.get("name") or node["type"])[:80], "config": node.get("config") if isinstance(node.get("config"), dict) else {}}
                 value = data.get("input", {})
-                context = {"input": value, "trigger": value, "nodes": {}, "env": dict(os.environ), "_depth": 0}
+                context = {"input": value, "trigger": value, "nodes": {}, "env": flow_env(), "_depth": 0}
                 return self.reply(200, {"output": jsonable(execute_node(node, value, context))})
             if path.startswith("/api/runs/") and path.endswith("/cancel"):
                 run_id = path.split("/")[3]
@@ -967,6 +1007,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,60}(?:_KEY|_TOKEN)", name) or not value or len(value) > 8000:
                     raise ValueError("Variablenname muss mit _KEY oder _TOKEN enden; Wert darf nicht leer sein")
                 os.environ[name] = value
+                UI_CREDENTIALS.add(name)
                 return self.reply(200, {"name": name, "set": True})
             if path.startswith("/api/run/"):
                 flow = get_flow(path.split("/")[3])
@@ -990,7 +1031,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(400, {"error": str(error)})
 
     def do_DELETE(self):
-        if not self.secure():
+        if not self.host_ok() or not self.secure():
             return
         path = urllib.parse.urlparse(self.path).path
         if path.startswith("/api/flows/"):
@@ -1006,6 +1047,7 @@ def main():
     parser.add_argument("--port", type=int, default=PORT)
     args = parser.parse_args()
     connect().close()
+    reap_orphaned_runs()
     stop = threading.Event()
     threading.Thread(target=scheduler, args=(stop,), daemon=True).start()
     server = ThreadingHTTPServer((HOST, args.port), Handler)
