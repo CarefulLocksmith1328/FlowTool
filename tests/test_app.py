@@ -6,6 +6,7 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from datetime import datetime, timezone
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 from unittest.mock import patch
@@ -59,6 +60,13 @@ class LocalFlowTests(unittest.TestCase):
         flow["nodes"][0]["type"] = "unknown"
         with self.assertRaisesRegex(ValueError, "Knotentyp"):
             app.save_flow(flow)
+
+    def test_render_keeps_falsy_values(self):
+        context = {"input": {"zero": 0, "flag": False, "missing": None}}
+        self.assertEqual(app.render("{{input.zero}}", context), 0)
+        self.assertEqual(app.render("{{input.flag}}", context), False)
+        self.assertEqual(app.render("Wert: {{input.zero}}", context), "Wert: 0")
+        self.assertEqual(app.render("Wert: {{input.missing}}", context), "Wert: ")
 
     def test_python_script_output(self):
         result = app.execute_node({"type": "script", "config": {"language": "python", "code": "output = {'value': input['value'] * 2}"}}, {"value": 3}, {"input": {"value": 3}})
@@ -155,6 +163,12 @@ class LocalFlowTests(unittest.TestCase):
             with self.assertRaises(urllib.error.HTTPError) as rejection:
                 urllib.request.urlopen(request)
             self.assertEqual(rejection.exception.code, 403)
+            for read_path in ("/api/flows", "/api/meta", "/api/connections", "/api/runs/abc"):
+                with self.assertRaises(urllib.error.HTTPError) as rejection:
+                    urllib.request.urlopen(base + read_path)
+                self.assertEqual(rejection.exception.code, 403, read_path)
+            with urllib.request.urlopen(urllib.request.Request(base + "/api/flows", headers={"X-Flow-Token": app.TOKEN})) as response:
+                self.assertEqual(response.status, 200)
             request = urllib.request.Request(base + f"/api/webhook/{flow['id']}/test-secret-123", data=b'{"score":8,"name":"Test"}', headers={"Content-Type": "application/json"}, method="POST")
             with urllib.request.urlopen(request) as response:
                 self.assertEqual(response.status, 202)
@@ -168,6 +182,140 @@ class LocalFlowTests(unittest.TestCase):
             self.assertEqual(os.getenv("TEST_FLOW_KEY"), "sample-secret")
         finally:
             os.environ.pop("TEST_FLOW_KEY", None)
+            server.shutdown()
+            server.server_close()
+
+    def http_fail_flow(self, on_error=None):
+        config = {"url": "https://example.invalid/api", "method": "GET", "retry": "3", "retry_delay": "0"}
+        if on_error:
+            config["on_error"] = on_error
+        return {"name": "Fehler-Test", "enabled": True, "nodes": [
+            {"id": "start", "type": "manual", "name": "Start", "config": {}},
+            {"id": "call", "type": "http", "name": "Aufruf", "config": config},
+            {"id": "fallback", "type": "text", "name": "Fallback", "config": {"value": "Fehler behandelt: {{input.error}}"}},
+        ], "edges": [{"from": "start", "to": "call"}, {"from": "call", "to": "fallback", "branch": "error"}]}
+
+    def test_retry_then_success(self):
+        flow = self.http_fail_flow()
+        flow["nodes"][1]["config"]["retry"] = "3"
+        flow["edges"] = [{"from": "start", "to": "call"}, {"from": "call", "to": "fallback"}]
+        responses = [RuntimeError("HTTP 500"), RuntimeError("HTTP 500"), {"status": 200, "body": {"ok": True}, "headers": {}}]
+        with patch.object(app, "http_request", side_effect=responses):
+            status, steps, outputs, error = app.run_steps(flow, "start", {})
+        self.assertEqual(status, "success")
+        self.assertEqual(steps[1]["attempts"], 3)
+        self.assertEqual(outputs["call"]["body"], {"ok": True})
+
+    def test_error_branch_handles_failure(self):
+        with patch.object(app, "http_request", side_effect=RuntimeError("HTTP 500")):
+            status, steps, outputs, error = app.run_steps(self.http_fail_flow(), "start", {})
+        self.assertEqual(status, "success")
+        self.assertEqual([s["node"] for s in steps], ["start", "call", "fallback"])
+        self.assertTrue(steps[1]["handled"])
+        self.assertIn("HTTP 500", outputs["fallback"]["text"])
+
+    def test_unhandled_error_fails_run(self):
+        flow = self.http_fail_flow()
+        flow["edges"] = [{"from": "start", "to": "call"}]
+        with patch.object(app, "http_request", side_effect=RuntimeError("HTTP 500")):
+            status, steps, outputs, error = app.run_steps(flow, "start", {})
+        self.assertEqual(status, "error")
+        self.assertIn("HTTP 500", error)
+        self.assertNotIn("fallback", outputs)
+
+    def test_on_error_continue_passes_error_output(self):
+        flow = self.http_fail_flow(on_error="continue")
+        flow["edges"] = [{"from": "start", "to": "call"}, {"from": "call", "to": "fallback", "branch": "true"}]
+        with patch.object(app, "http_request", side_effect=RuntimeError("kaputt")):
+            status, steps, outputs, error = app.run_steps(flow, "start", {})
+        self.assertEqual(status, "success")
+        self.assertEqual(outputs["call"]["error"], "kaputt")
+        self.assertIn("kaputt", outputs["fallback"]["text"])
+
+    def test_parallel_branches_and_cancel(self):
+        flow = {"name": "Parallel", "enabled": True, "nodes": [
+            {"id": "start", "type": "manual", "name": "Start", "config": {}},
+            {"id": "a", "type": "delay", "name": "A", "config": {"seconds": "0.2"}},
+            {"id": "b", "type": "delay", "name": "B", "config": {"seconds": "0.2"}},
+            {"id": "out", "type": "output", "name": "Ende", "config": {}},
+        ], "edges": [{"from": "start", "to": "a"}, {"from": "start", "to": "b"}, {"from": "a", "to": "out"}, {"from": "b", "to": "out"}]}
+        started = time.monotonic()
+        status, steps, outputs, error = app.run_steps(flow, "start", {})
+        self.assertEqual(status, "success")
+        self.assertEqual(sorted(s["node"] for s in steps), ["a", "b", "out", "start"])
+        self.assertLess(time.monotonic() - started, 0.5)
+        slow = {"name": "Langsam", "enabled": True, "nodes": [
+            {"id": "start", "type": "manual", "name": "Start", "config": {}},
+            {"id": "wait", "type": "delay", "name": "Warten", "config": {"seconds": "30"}},
+        ], "edges": [{"from": "start", "to": "wait"}]}
+        saved = app.save_flow(slow)
+        run_id = app.start_run(saved, payload={})
+        app.cancel_run(run_id)
+        run = self.wait_for(saved["id"])
+        self.assertEqual(run["status"], "cancelled")
+
+    def test_cron_parser(self):
+        base = datetime(2026, 1, 5, 10, 7, tzinfo=timezone.utc)
+        nxt = datetime.fromtimestamp(app.cron_next("*/15 * * * *", base), timezone.utc)
+        self.assertEqual((nxt.minute, nxt.hour, nxt.day), (15, 10, 5))
+        monday = datetime.fromtimestamp(app.cron_next("0 9 * * 1", base), timezone.utc)
+        self.assertEqual((monday.weekday(), monday.hour, monday.minute), (0, 9, 0))
+        self.assertEqual(monday.day, 12)
+        with self.assertRaises(ValueError):
+            app.cron_next("* * *", datetime.now(timezone.utc))
+        with self.assertRaises(ValueError):
+            app.cron_next("61 * * * *", datetime.now(timezone.utc))
+
+    def test_flow_versions_and_restore(self):
+        flow = app.save_flow(self.sample())
+        flow["name"] = "Umbenannt"
+        app.save_flow(flow)
+        versions = app.flow_versions(flow["id"])
+        self.assertEqual(len(versions), 2)
+        restored = app.restore_version(flow["id"], versions[-1]["id"])
+        self.assertEqual(restored["name"], "Bedingung prüfen")
+        self.assertEqual(app.get_flow(flow["id"])["name"], "Bedingung prüfen")
+        with self.assertRaises(ValueError):
+            app.restore_version(flow["id"], "unbekannt")
+
+    def test_subflow_node(self):
+        inner = app.save_flow({"name": "Inner", "enabled": False, "nodes": [
+            {"id": "start", "type": "manual", "name": "Start", "config": {}},
+            {"id": "greet", "type": "text", "name": "Gruss", "config": {"value": "Hallo {{input.name}}"}},
+            {"id": "out", "type": "output", "name": "Ende", "config": {}},
+        ], "edges": [{"from": "start", "to": "greet"}, {"from": "greet", "to": "out"}]})
+        outer = {"name": "Outer", "enabled": True, "nodes": [
+            {"id": "start", "type": "manual", "name": "Start", "config": {}},
+            {"id": "sub", "type": "subflow", "name": "Subflow", "config": {"flow_id": inner["id"], "input": "{{input}}", "timeout": "30"}},
+            {"id": "out", "type": "output", "name": "Ende", "config": {}},
+        ], "edges": [{"from": "start", "to": "sub"}, {"from": "sub", "to": "out"}]}
+        status, steps, outputs, error = app.run_steps(outer, "start", {"name": "Felix"})
+        self.assertEqual(status, "success")
+        self.assertEqual(outputs["sub"]["output"]["text"], "Hallo Felix")
+        self.assertEqual(outputs["out"]["output"]["text"], "Hallo Felix")
+
+    def test_test_node_and_webhook_respond_api(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        try:
+            body = json.dumps({"node": {"type": "text", "config": {"value": "Hi {{input.name}}"}}, "input": {"name": "Felix"}}).encode()
+            request = urllib.request.Request(base + "/api/test-node", data=body, headers={"Content-Type": "application/json", "X-Flow-Token": app.TOKEN}, method="POST")
+            with urllib.request.urlopen(request) as response:
+                self.assertEqual(json.loads(response.read())["output"], {"text": "Hi Felix"})
+            flow = {"name": "Hook", "enabled": True, "nodes": [
+                {"id": "hook", "type": "webhook", "name": "Hook", "config": {"token": "tok-1", "respond": "result"}},
+                {"id": "t", "type": "text", "name": "Text", "config": {"value": "OK {{input.name}}"}},
+                {"id": "out", "type": "output", "name": "Ende", "config": {}},
+            ], "edges": [{"from": "hook", "to": "t"}, {"from": "t", "to": "out"}]}
+            flow = app.save_flow(flow)
+            request = urllib.request.Request(base + f"/api/webhook/{flow['id']}/tok-1", data=b'{"name":"Felix"}', headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(request) as response:
+                payload = json.loads(response.read())
+            self.assertEqual(response.status, 200)
+            self.assertEqual(payload["status"], "success")
+            self.assertEqual(payload["result"], {"text": "OK Felix"})
+        finally:
             server.shutdown()
             server.server_close()
 
