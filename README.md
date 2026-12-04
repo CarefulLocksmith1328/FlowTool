@@ -4,11 +4,14 @@ Ein lokal laufender visueller Flow-Editor für Automationen, ChatGPT, Claude, Gi
 
 ## Windows installieren
 
-1. [`FlowTool-Windows.zip`](downloads/FlowTool-Windows.zip) herunterladen und vollständig entpacken.
-2. `Install-FlowTool.cmd` doppelklicken. Es installiert FlowTool ohne Administratorrechte unter `%LOCALAPPDATA%\Programs\FlowTool` und legt Verknüpfungen im Startmenü und auf dem Desktop an.
-3. FlowTool starten. Die grafische Oberfläche öffnet sich im Standardbrowser. Über **FlowTool beenden** in der Seitenleiste wird der lokale Server geschlossen.
+**Variante A – portables Paket (aktuell, mit Python 3.10+ auf dem Zielrechner):**
+1. [`FlowTool-Windows-Portable.zip`](downloads/FlowTool-Windows-Portable.zip) herunterladen und vollständig entpacken.
+2. `start-windows.bat` doppelklicken (nutzt `py -3` oder `python`). Danach `http://127.0.0.1:8765` im Browser öffnen.
+3. Daten liegen im lokalen Ordner `data/` neben der App.
 
-Für die installierte Windows-Version ist keine separate Python-Installation nötig. Eigene Flows liegen dauerhaft unter `%LOCALAPPDATA%\FlowTool\flows.db` und bleiben bei Aktualisierungen erhalten. Python-Skript-Knoten benötigen allerdings ein separat installiertes Python; Git, Docker und JavaScript benötigen ihre jeweiligen Programme.
+**Variante B – installierbare App ohne Python (exe):** Die Datei `FlowTool-Windows.zip` im Ordner `downloads/` stammt noch aus einer älteren Version. Für einen aktuellen Stand auf einem Windows-Rechner `python -m pip install -r requirements-build.txt` und danach `python build_windows.py` ausführen (erzeugt eine neue `downloads/FlowTool-Windows.zip`). Danach wie bisher: ZIP entpacken, `Install-FlowTool.cmd` doppelklicken — installiert ohne Administratorrechte unter `%LOCALAPPDATA%\Programs\FlowTool` mit Verknüpfungen, FlowTool starten, **FlowTool beenden** in der Seitenleiste schließt den Server. Eigene Flows liegen dauerhaft unter `%LOCALAPPDATA%\FlowTool\flows.db`. Python-Skript-Knoten benötigen ein separat installiertes Python; Git, Docker und JavaScript benötigen ihre jeweiligen Programme.
+
+Das portable Paket (Variante A) kann auf jedem OS gebaut werden: `python build_portable.py`.
 
 **Aus dem Quellcode starten:** Python 3.10+ installieren, unter Windows `start-windows.bat` öffnen oder `python app.py` ausführen. Unter macOS/Linux `python3 app.py`. Danach `http://127.0.0.1:8765` öffnen. Dabei liegen die Daten im lokalen Ordner `data/`.
 
