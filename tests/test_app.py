@@ -61,6 +61,13 @@ class LocalFlowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Knotentyp"):
             app.save_flow(flow)
 
+    def test_render_keeps_falsy_values(self):
+        context = {"input": {"zero": 0, "flag": False, "missing": None}}
+        self.assertEqual(app.render("{{input.zero}}", context), 0)
+        self.assertEqual(app.render("{{input.flag}}", context), False)
+        self.assertEqual(app.render("Wert: {{input.zero}}", context), "Wert: 0")
+        self.assertEqual(app.render("Wert: {{input.missing}}", context), "Wert: ")
+
     def test_python_script_output(self):
         result = app.execute_node({"type": "script", "config": {"language": "python", "code": "output = {'value': input['value'] * 2}"}}, {"value": 3}, {"input": {"value": 3}})
         self.assertEqual(result, {"value": 6})

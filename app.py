@@ -260,7 +260,12 @@ def render(value, context):
     whole = EXPR.fullmatch(value)
     if whole:
         return resolve_path(context, whole.group(1).strip())
-    return EXPR.sub(lambda m: str(resolve_path(context, m.group(1).strip()) or ""), value)
+
+    def substitute(match):
+        resolved = resolve_path(context, match.group(1).strip())
+        return "" if resolved is None else str(resolved)
+
+    return EXPR.sub(substitute, value)
 
 
 def parse_json_field(raw, default):
