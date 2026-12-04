@@ -21,6 +21,17 @@ Für die installierte Windows-Version ist keine separate Python-Installation nö
 
 Die Beschreibung wird an den gewählten API-Anbieter übertragen. API-Schlüssel bleiben nur für die laufende FlowTool-Sitzung im Prozessspeicher.
 
+## Orchestrierung
+
+- **Parallele Ausführung:** Unabhängige Zweige eines Flows laufen gleichzeitig (bis zu 8 Knoten parallel, bis zu 4 Läufe gleichzeitig in der Warteschlange).
+- **Retry und Fehlerbehandlung:** Jeder Aktionsknoten kann Wiederholungen mit exponentiellem Backoff (`retry`, `retry_delay`) konfigurieren. Bei Fehler lässt sich das Verhalten wählen: `Abbrechen` oder `Weiter mit Fehler-Ausgabe` (`on_error`). Über den **Fehler-Ausgang** eines Knotens (rote Kante) läuft ein eigener Fehler-Pfad weiter.
+- **Subflows:** Der Knoten „Subflow“ führt einen anderen gespeicherten Flow synchron aus und gibt dessen Ergebnis zurück (Verschachtelung max. 5 Ebenen).
+- **Cron-Zeitpläne:** Startknoten „Zeitplan“ mit Modus `cron` (5-Felder-Cron, z. B. `0 9 * * 1-5`) oder klassischem Intervall.
+- **Läufe verwalten:** Laufende oder wartende Läufe lassen sich in der Ansicht „Läufe“ abbrechen (Status `Abgebrochen`). Jeder Lauf speichert sein Endergebnis.
+- **Knoten testen:** Im Inspektor kann ein einzelner Knoten mit Test-Eingabe ausgeführt werden, ohne den Flow zu starten oder zu speichern.
+- **Versionen:** Jeder Speichervorgang legt eine Version an (max. 50 pro Flow). Über **Verlauf** im Editor lassen sich ältere Stände ansehen und wiederherstellen.
+- **Webhook-Antwort:** Webhook-Startknoten können mit `result` den Lauf abwarten und das Endergebnis als JSON-Antwort zurückgeben (statt sofort `202`).
+
 ## Flow manuell erstellen
 
 1. „Neuer Flow“ wählen oder die Vorlage „KI-Recherche“ laden.
@@ -35,13 +46,13 @@ Die Beschreibung wird an den gewählten API-Anbieter übertragen. API-Schlüssel
 - **Docker:** Docker Desktop/Engine installieren und starten. Der Tab „Verbindungen“ zeigt laufende Container. Ein Docker-Knoten führt `docker exec` in einem bestehenden Container aus. Er kann auf dessen Daten zugreifen.
 - **Skripte:** Im Quellcode-Start ist Python verfügbar. In der installierten Windows-App muss Python für Python-Skript-Knoten separat installiert sein. JavaScript benötigt Node.js. `input` enthält die Ausgabe des Vorgängers. Ergebnis in `output` setzen, etwa `output = {"text": input["text"].upper()}`. Skripte laufen lokal mit den Rechten des angemeldeten Benutzers.
 - **Webhook:** Im Flow einen Webhook-Startknoten anlegen. Der Editor zeigt die URL. `POST` mit JSON-Body und dem im Flow hinterlegten Token startet den Flow; Beispiel: `curl -X POST -H "Content-Type: application/json" -d '{"name":"Felix"}' 'http://127.0.0.1:8765/api/webhook/FLOW_ID/TOKEN'`.
-- **Intervall:** Startknoten „Zeitplan“ mit Intervall in Sekunden. Der Server muss laufen; Jobs werden beim Start neu registriert und sind kein exakter Cron-Ersatz.
+- **Intervall:** Startknoten „Zeitplan“ mit Intervall in Sekunden oder Cron-Ausdruck (siehe Orchestrierung). Der Server muss laufen; Jobs werden beim Start neu registriert.
 
 ## Sicherheit und Grenzen
 
 Die App bindet nur an `127.0.0.1`; die Oberfläche verwendet einen kurzlebigen Sitzungsschlüssel für ihre API. Webhooks verwenden eigene Token. Setze keine fremden Flows unbesehen in Gang: Skript-, Git- und Docker-Knoten können Dateien verändern. Schlüssel aus „Verbindungen“ bleiben bis zum Server-Neustart im Prozessspeicher; sie werden nicht in die Datenbank geschrieben. Verwende für HTTP-Zugangsdaten `{{env.NAME}}`, statt sie direkt in Felder zu schreiben. Exportierte Flows enthalten Konfiguration und Webhook-Token, daher Exporte vertraulich behandeln.
 
-Dies ist ein funktionsfähiger lokaler Startstand, **keine vollständige n8n-Nachbildung**. Es fehlen unter anderem der große Connector-Katalog, OAuth, Secret-Vault, Subflows, kollaborative Rollen, Debugger, Distributed Worker und produktionsreife Queue. Für eine öffentliche Bereitstellung ist die App nicht ausgelegt. KI-Entwürfe können Fehler enthalten und sollten vor der Ausführung geprüft werden.
+Dies ist ein funktionsfähiger lokaler Stand mit Orchestrierungskern (Parallelität, Retry, Fehler-Pfade, Subflows, Cron, Versionierung), **keine vollständige n8n-Nachbildung**. Es fehlen unter anderem der große Connector-Katalog, OAuth, Secret-Vault, kollaborative Rollen, Distributed Worker und eine produktionsreife externe Queue. Für eine öffentliche Bereitstellung ist die App nicht ausgelegt. KI-Entwürfe können Fehler enthalten und sollten vor der Ausführung geprüft werden.
 
 ## Tests
 

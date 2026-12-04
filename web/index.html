@@ -23,7 +23,7 @@
     <main>
       <header class="topbar">
         <div class="heading"><div class="eyebrow" id="breadcrumb">AUTOMATION / EDITOR</div><input id="flowName" aria-label="Flow-Name" value="Neuer Flow"><div class="subheading" id="subtitle">Baue deinen Ablauf mit Knoten und Verbindungen.</div></div>
-        <div class="top-actions"><label class="toggle"><input type="checkbox" id="enabled"><span class="toggle-track"></span><span>Aktiv</span></label><button class="button quiet" id="importBtn">Import</button><button class="button quiet" id="exportBtn">Export</button><button class="button quiet" id="deleteFlow" title="Aktuellen Flow löschen">Löschen</button><button class="button secondary" id="saveBtn">Speichern</button><button class="button primary" id="runBtn">▶ Flow starten</button></div>
+        <div class="top-actions"><label class="toggle"><input type="checkbox" id="enabled"><span class="toggle-track"></span><span>Aktiv</span></label><button class="button quiet" id="importBtn">Import</button><button class="button quiet" id="exportBtn">Export</button><button class="button quiet" id="deleteFlow" title="Aktuellen Flow löschen">Löschen</button><button class="button quiet" id="historyBtn" title="Gespeicherte Versionen anzeigen">Verlauf</button><button class="button secondary" id="saveBtn">Speichern</button><button class="button primary" id="runBtn">▶ Flow starten</button></div>
       </header>
       <section id="editor" class="view active">
         <div class="workspace">
@@ -41,6 +41,8 @@
     </main>
   </div>
   <dialog id="runDialog"><form method="dialog"><div class="eyebrow">MANUELLER START</div><h2>Eingaben für diesen Lauf</h2><p>Optional: Übergib JSON an den Startknoten. Ohne Eingabe wird ein leeres Objekt verwendet.</p><textarea id="runPayload" rows="6" spellcheck="false">{}</textarea><div class="dialog-actions"><button class="button quiet" value="cancel">Abbrechen</button><button class="button primary" id="confirmRun" value="run">Jetzt starten</button></div></form></dialog>
+  <dialog id="testDialog"><form method="dialog"><div class="eyebrow">KNOTEN TESTEN</div><h2>Knoten einzeln ausführen</h2><p>Eingabe-JSON für <code>{{input}}</code> (ohne Speichern oder Flow-Start):</p><textarea id="testInput" rows="5" spellcheck="false">{}</textarea><pre id="testOutput" style="white-space:pre-wrap;max-height:220px;overflow:auto;background:#101820;padding:10px;border-radius:8px;font-size:11px"></pre><div class="dialog-actions"><button class="button quiet" value="close">Schließen</button><button class="button primary" type="button" id="runTestNode">Knoten ausführen</button></div></form></dialog>
+  <dialog id="versionDialog"><form method="dialog"><div class="eyebrow">VERSIONEN</div><h2>Gespeicherte Stände</h2><div id="versionList"></div><div class="dialog-actions"><button class="button quiet" value="close">Schließen</button></div></form></dialog>
   <div id="toast" role="status" aria-live="polite"></div>
   <script src="/app.js"></script>
 </body>

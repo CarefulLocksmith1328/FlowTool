@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import concurrent.futures
 import contextlib
 import io
 import json
@@ -20,7 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -35,8 +36,12 @@ DESKTOP_MODE = False
 TOKEN = secrets.token_urlsafe(32)
 MAX_BODY = 2_000_000
 MAX_NODES = 200
+MAX_CONCURRENT_RUNS = 4
+MAX_PARALLEL_NODES = 8
+SUBFLOW_MAX_DEPTH = 5
+MAX_VERSIONS = 50
 EXPR = re.compile(r"{{\s*([^{}]+?)\s*}}")
-NODE_TYPES = {"manual", "webhook", "schedule", "text", "set", "condition", "http", "llm", "script", "github", "docker", "delay", "output"}
+NODE_TYPES = {"manual", "webhook", "schedule", "text", "set", "condition", "http", "llm", "script", "github", "docker", "delay", "subflow", "output"}
 FLOW_DRAFT_SCHEMA = {
     "type": "object", "additionalProperties": False,
     "properties": {
@@ -50,12 +55,12 @@ FLOW_DRAFT_SCHEMA = {
         "edges": {"type": "array", "items": {
             "type": "object", "additionalProperties": False,
             "properties": {"from": {"type": "string"}, "to": {"type": "string"},
-                           "branch": {"type": "string", "enum": ["true", "false"]}},
+                           "branch": {"type": "string", "enum": ["true", "false", "error"]}},
             "required": ["from", "to", "branch"]}},
     },
     "required": ["name", "notes", "nodes", "edges"],
 }
-FLOW_ASSISTANT_INSTRUCTIONS = """Erstelle einen ausführbaren Entwurf für Local Flow Studio als JSON. Beginne mit genau einem Startknoten (normalerweise manual). Verwende nur unterstützte Typen: manual, webhook, schedule, text, set, condition, http, llm, script, github, docker, delay, output. Jeder Knoten erhält eine kurze eindeutige ID, einen verständlichen Namen und config_json als JSON-Objekt im String. Verbinde die Knoten zu einem gerichteten azyklischen Graphen. Verwende bei Bedingungs-Ausgängen branch true oder false, sonst true. Konfiguration: text {\"value\":\"...\"}; set {\"value\":\"{\\\"feld\\\":\\\"wert\\\"}\"}; condition {\"left\":\"{{input.feld}}\",\"operator\":\"equals\",\"right\":\"...\"}; http {\"url\":\"https://...\",\"method\":\"GET\"}; llm {\"provider\":\"openai\" oder \"anthropic\",\"prompt\":\"{{input.text}}\"}; output {}. Für fehlende Details nutze Platzhalter und erkläre sie in notes. Keine echten Geheimnisse in die Konfiguration schreiben. Erzeuge keine Ausführung; der Nutzer prüft den Entwurf vor dem Speichern und Starten."""
+FLOW_ASSISTANT_INSTRUCTIONS = """Erstelle einen ausführbaren Entwurf für Local Flow Studio als JSON. Beginne mit genau einem Startknoten (normalerweise manual). Verwende nur unterstützte Typen: manual, webhook, schedule, text, set, condition, http, llm, script, github, docker, delay, subflow, output. Jeder Knoten erhält eine kurze eindeutige ID, einen verständlichen Namen und config_json als JSON-Objekt im String. Verbinde die Knoten zu einem gerichteten azyklischen Graphen. Verwende bei Bedingungs-Ausgängen branch true oder false, sonst true. Konfiguration: text {\"value\":\"...\"}; set {\"value\":\"{\\\"feld\\\":\\\"wert\\\"}\"}; condition {\"left\":\"{{input.feld}}\",\"operator\":\"equals\",\"right\":\"...\"}; http {\"url\":\"https://...\",\"method\":\"GET\"}; llm {\"provider\":\"openai\" oder \"anthropic\",\"prompt\":\"{{input.text}}\"}; output {}. Für fehlende Details nutze Platzhalter und erkläre sie in notes. Keine echten Geheimnisse in die Konfiguration schreiben. Erzeuge keine Ausführung; der Nutzer prüft den Entwurf vor dem Speichern und Starten."""
 
 
 def now():
@@ -73,6 +78,10 @@ def connect():
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("CREATE TABLE IF NOT EXISTS flows (id TEXT PRIMARY KEY, name TEXT NOT NULL, body TEXT NOT NULL, updated TEXT NOT NULL)")
     conn.execute("CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, flow_id TEXT NOT NULL, status TEXT NOT NULL, trigger TEXT NOT NULL, steps TEXT NOT NULL, started TEXT NOT NULL, finished TEXT, error TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS flow_versions (id TEXT PRIMARY KEY, flow_id TEXT NOT NULL, body TEXT NOT NULL, created TEXT NOT NULL)")
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(runs)")}
+    if "result" not in columns:
+        conn.execute("ALTER TABLE runs ADD COLUMN result TEXT")
     conn.commit()
     return conn
 
@@ -113,6 +122,8 @@ def validate_flow(flow):
     for edge in edges:
         if not isinstance(edge, dict) or edge.get("from") not in indegree or edge.get("to") not in indegree:
             raise ValueError("Verbindung verweist auf unbekannten Knoten")
+        if edge.get("branch", "true") not in ("true", "false", "error"):
+            raise ValueError("Ungültiger Verbindungszweig")
         indegree[edge["to"]] += 1
         links[edge["from"]].append(edge["to"])
     queue = [i for i, d in indegree.items() if d == 0]
@@ -136,7 +147,23 @@ def save_flow(flow):
     flow["id"] = str(flow.get("id") or uid())
     with database() as db:
         db.execute("INSERT INTO flows(id,name,body,updated) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET name=excluded.name,body=excluded.body,updated=excluded.updated", (flow["id"], flow["name"], json.dumps(flow, ensure_ascii=False), now()))
+        db.execute("INSERT INTO flow_versions(id,flow_id,body,created) VALUES(?,?,?,?)", (uid(), flow["id"], json.dumps(flow, ensure_ascii=False), now()))
+        db.execute("DELETE FROM flow_versions WHERE flow_id=? AND id NOT IN (SELECT id FROM flow_versions WHERE flow_id=? ORDER BY rowid DESC LIMIT ?)", (flow["id"], flow["id"], MAX_VERSIONS))
     return flow
+
+
+def flow_versions(flow_id):
+    with database() as db:
+        rows = db.execute("SELECT id,body,created FROM flow_versions WHERE flow_id=? ORDER BY rowid DESC", (flow_id,)).fetchall()
+    return [{"id": r["id"], "created": r["created"], "name": json.loads(r["body"]).get("name", "")} for r in rows]
+
+
+def restore_version(flow_id, version_id):
+    with database() as db:
+        row = db.execute("SELECT body FROM flow_versions WHERE id=? AND flow_id=?", (version_id, flow_id)).fetchone()
+    if not row:
+        raise ValueError("Version nicht gefunden")
+    return save_flow(json.loads(row["body"]))
 
 
 def get_flow(flow_id):
@@ -149,6 +176,67 @@ def list_flows():
     with database() as db:
         rows = db.execute("SELECT id,name,body,updated FROM flows ORDER BY updated DESC").fetchall()
     return [{"id": r["id"], "name": r["name"], "enabled": json.loads(r["body"]).get("enabled", False), "updated": r["updated"]} for r in rows]
+
+
+def cron_field(expr, low, high):
+    values = set()
+    for part in str(expr).split(","):
+        part = part.strip()
+        if not part:
+            raise ValueError("Leeres Cron-Feld")
+        step = 1
+        rng = part
+        if "/" in part:
+            rng, _, step_text = part.partition("/")
+            step = int(step_text)
+            if step < 1:
+                raise ValueError("Cron-Schrittweite muss mindestens 1 sein")
+        if rng in ("*", ""):
+            start, end = low, high
+        elif "-" in rng:
+            first, _, last = rng.partition("-")
+            start, end = int(first), int(last)
+        else:
+            start = int(rng)
+            end = high if "/" in part else start
+        if not (low <= start <= high and low <= end <= high and start <= end):
+            raise ValueError(f"Cron-Wert außerhalb des Bereichs {low}-{high}: {part}")
+        values.update(range(start, end + 1, step))
+    if not values:
+        raise ValueError("Leeres Cron-Feld")
+    return values
+
+
+def cron_next(expr, after=None):
+    fields = str(expr).split()
+    if len(fields) != 5:
+        raise ValueError("Cron-Ausdruck braucht 5 Felder: Minute Stunde Tag Monat Wochentag")
+    minutes = cron_field(fields[0], 0, 59)
+    hours = cron_field(fields[1], 0, 23)
+    doms = cron_field(fields[2], 1, 31)
+    months = cron_field(fields[3], 1, 12)
+    dows = {0 if v == 7 else v for v in cron_field(fields[4], 0, 7)}
+    dom_star = fields[2].strip() == "*"
+    dow_star = fields[4].strip() == "*"
+    base = after or datetime.now(timezone.utc)
+    moment = base.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    day = moment.date()
+    for _ in range(366 * 5):
+        if day.month in months:
+            cron_dow = (day.weekday() + 1) % 7
+            day_ok = (day.day in doms) if (dom_star or dow_star) else (day.day in doms or cron_dow in dows)
+            if dow_star:
+                day_ok = day.day in doms
+            elif dom_star:
+                day_ok = cron_dow in dows
+            if day_ok:
+                for hour in sorted(hours):
+                    for minute in sorted(minutes):
+                        candidate = datetime(day.year, day.month, day.day, hour, minute, tzinfo=timezone.utc)
+                        if candidate >= moment:
+                            return candidate.timestamp()
+        day += timedelta(days=1)
+    raise ValueError("Kein Cron-Termin innerhalb von 5 Jahren gefunden")
 
 
 def resolve_path(obj, path):
@@ -435,7 +523,48 @@ def execute_node(node, value, context):
         if not args:
             raise ValueError("Container-Befehl fehlt")
         return {"container": container, "stdout": docker_command(["exec", container, *args], timeout=min(float(cfg.get("timeout") or 30), 120))}
+    if kind == "subflow":
+        target = get_flow(str(cfg.get("flow_id") or ""))
+        if not target:
+            raise ValueError("Zielflow nicht gefunden; zuerst speichern")
+        depth = int(context.get("_depth") or 0)
+        if depth >= SUBFLOW_MAX_DEPTH:
+            raise ValueError(f"Subflow-Verschachtelung zu tief (max. {SUBFLOW_MAX_DEPTH})")
+        sub_payload = cfg.get("input")
+        if sub_payload is None:
+            sub_payload = value
+        try:
+            timeout = min(max(float(cfg.get("timeout") or 60), 1), 300)
+        except (ValueError, TypeError):
+            timeout = 60
+        status, steps, outputs, error = run_steps(target, None, sub_payload, depth=depth + 1, deadline=time.monotonic() + timeout)
+        final = None
+        for node in target["nodes"]:
+            if node["type"] == "output" and node["id"] in outputs:
+                final = outputs[node["id"]]
+        if final is None and steps:
+            final = steps[-1].get("output")
+        return {"status": status, "output": final, "steps": len(steps), "error": error}
     raise ValueError("Knotentyp nicht unterstützt")
+
+
+class Cancelled(Exception):
+    pass
+
+
+RUN_SEM = threading.Semaphore(MAX_CONCURRENT_RUNS)
+CANCELLED = set()
+CANCEL_LOCK = threading.Lock()
+
+
+def cancel_run(run_id):
+    with CANCEL_LOCK:
+        CANCELLED.add(run_id)
+
+
+def is_cancelled(run_id):
+    with CANCEL_LOCK:
+        return run_id in CANCELLED
 
 
 def flow_order(flow):
@@ -455,42 +584,150 @@ def flow_order(flow):
             indegree[e["to"]] -= 1
             if indegree[e["to"]] == 0:
                 queue.append(e["to"])
-    return nodes, incoming, order
+    return nodes, incoming, outgoing, order
 
 
-def update_run(run_id, status, steps, error=None, finish=False):
+def edge_fires(edge, src_type, out, failed):
+    branch = edge.get("branch", "true")
+    if branch == "error":
+        return failed
+    if src_type == "condition":
+        return branch == ("true" if bool((out or {}).get("match")) else "false")
+    return True
+
+
+def run_steps(flow, trigger_id, payload, depth=0, deadline=None, progress=None, run_id=None):
+    if trigger_id is None:
+        trigger_id = next((n["id"] for n in flow["nodes"] if n["type"] in ("manual", "webhook", "schedule")), None)
+    if trigger_id is None:
+        raise ValueError("Füge zuerst einen Startknoten hinzu")
+    nodes, incoming, outgoing, order = flow_order(flow)
+    rank = {node_id: i for i, node_id in enumerate(order)}
+    outputs, failed, steps = {}, {}, []
+    active = {trigger_id}
+    lock = threading.Lock()
+    unhandled = []
+
+    def record(step):
+        with lock:
+            steps.append(step)
+        if progress:
+            progress("running", steps, None)
+
+    def inputs_for(node_id):
+        values = []
+        for e in incoming[node_id]:
+            src = e["from"]
+            if src in outputs and edge_fires(e, nodes[src]["type"], outputs[src], False):
+                values.append(outputs[src])
+            elif src in failed and e.get("branch") == "error":
+                values.append(failed[src])
+        return values
+
+    def run_one(node_id):
+        node = nodes[node_id]
+        ins = inputs_for(node_id)
+        value = payload if node_id == trigger_id else (ins[0] if len(ins) == 1 else ins)
+        context = {"input": value, "trigger": payload, "nodes": outputs, "env": dict(os.environ), "_depth": depth}
+        cfg = node.get("config", {})
+        try:
+            attempts = 1 + min(max(int(float(cfg.get("retry") or 0)), 0), 10)
+        except (ValueError, TypeError):
+            attempts = 1
+        try:
+            delay = min(max(float(cfg.get("retry_delay") or 1), 0), 60)
+        except (ValueError, TypeError):
+            delay = 1
+        stamp = now()
+        for attempt in range(attempts):
+            if run_id and is_cancelled(run_id):
+                raise Cancelled()
+            try:
+                result = jsonable(execute_node(node, value, context))
+                return node_id, node, value, stamp, {"status": "success", "output": result, "attempts": attempt + 1}, None
+            except Cancelled:
+                raise
+            except Exception as error:
+                if attempt + 1 < attempts:
+                    time.sleep(min(delay * (2 ** attempt), 60))
+                else:
+                    return node_id, node, value, stamp, None, error
+        return node_id, node, value, stamp, None, RuntimeError("unbekannter Fehler")
+
+    while active:
+        if run_id and is_cancelled(run_id):
+            raise Cancelled()
+        if deadline and time.monotonic() > deadline:
+            raise RuntimeError("Zeitlimit des Laufs erreicht")
+        ready = []
+        for node_id in sorted(active, key=lambda i: rank.get(i, 0)):
+            fired = any((e["from"] in outputs and edge_fires(e, nodes[e["from"]]["type"], outputs[e["from"]], False)) or (e["from"] in failed and e.get("branch") == "error") for e in incoming[node_id])
+            waiting = any(e["from"] in active and e["from"] not in outputs and e["from"] not in failed for e in incoming[node_id])
+            if (fired or node_id == trigger_id) and not waiting:
+                ready.append(node_id)
+        for node_id in ready:
+            active.discard(node_id)
+        if not ready:
+            break
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(MAX_PARALLEL_NODES, len(ready))) as pool:
+            results = list(pool.map(run_one, ready))
+        for node_id, node, value, stamp, ok, err in results:
+            if ok is not None:
+                outputs[node_id] = ok["output"]
+                record({"node": node_id, "name": node.get("name", node["type"]), "status": "success", "output": ok["output"], "attempts": ok["attempts"], "at": stamp})
+                for e in outgoing[node_id]:
+                    if edge_fires(e, node["type"], outputs[node_id], False):
+                        active.add(e["to"])
+            else:
+                on_error = str(node.get("config", {}).get("on_error") or "stop")
+                error_edges = [e for e in outgoing[node_id] if e.get("branch") == "error"]
+                step = {"node": node_id, "name": node.get("name", node["type"]), "status": "error", "error": str(err), "at": stamp}
+                if on_error == "continue":
+                    outputs[node_id] = {"error": str(err), "input": value}
+                    step["handled"] = True
+                    record(step)
+                    for e in outgoing[node_id]:
+                        if e.get("branch", "true") != "error":
+                            active.add(e["to"])
+                elif error_edges:
+                    failed[node_id] = {"error": str(err), "node": node_id}
+                    step["handled"] = True
+                    record(step)
+                    for e in error_edges:
+                        active.add(e["to"])
+                else:
+                    failed[node_id] = {"error": str(err), "node": node_id}
+                    unhandled.append(str(err))
+                    record(step)
+    status = "error" if unhandled else "success"
+    return status, steps, outputs, (unhandled[0] if unhandled else None)
+
+
+def compute_result(flow, outputs, steps):
+    finals = [outputs[n["id"]] for n in flow["nodes"] if n["type"] == "output" and n["id"] in outputs]
+    if len(finals) == 1:
+        return finals[0]
+    if finals:
+        return finals
+    return steps[-1].get("output") if steps else None
+
+
+def update_run(run_id, status, steps, error=None, finish=False, result=None):
     with database() as db:
-        db.execute("UPDATE runs SET status=?,steps=?,error=?,finished=? WHERE id=?", (status, json.dumps(jsonable(steps), ensure_ascii=False), error, now() if finish else None, run_id))
+        db.execute("UPDATE runs SET status=?,steps=?,error=?,finished=?,result=? WHERE id=?", (status, json.dumps(jsonable(steps), ensure_ascii=False), error, now() if finish else None, json.dumps(jsonable(result), ensure_ascii=False) if result is not None else None, run_id))
 
 
 def run_flow(flow, run_id, trigger_id, payload):
-    steps = []
-    update_run(run_id, "running", steps)
-    try:
-        nodes, incoming, order = flow_order(flow)
-        outputs, active = {}, {trigger_id}
-        for node_id in order:
-            if node_id not in active:
-                continue
-            node = nodes[node_id]
-            inputs = [outputs[e["from"]] for e in incoming[node_id] if e["from"] in outputs and (nodes[e["from"]]["type"] != "condition" or e.get("branch", "true") == ("true" if outputs[e["from"]]["match"] else "false"))]
-            value = payload if node_id == trigger_id else (inputs[0] if len(inputs) == 1 else inputs)
-            context = {"input": value, "trigger": payload, "nodes": outputs, "env": dict(os.environ)}
-            stamp = now()
-            try:
-                result = jsonable(execute_node(node, value, context))
-                outputs[node_id] = result
-                steps.append({"node": node_id, "name": node.get("name", node["type"]), "status": "success", "output": result, "at": stamp})
-                for e in flow["edges"]:
-                    if e["from"] == node_id and (node["type"] != "condition" or e.get("branch", "true") == ("true" if result["match"] else "false")):
-                        active.add(e["to"])
-                update_run(run_id, "running", steps)
-            except Exception as error:
-                steps.append({"node": node_id, "name": node.get("name", node["type"]), "status": "error", "error": str(error), "at": stamp})
-                raise
-        update_run(run_id, "success", steps, finish=True)
-    except Exception as error:
-        update_run(run_id, "error", steps, str(error), finish=True)
+    with RUN_SEM:
+        if is_cancelled(run_id):
+            update_run(run_id, "cancelled", [], "Abgebrochen", finish=True)
+            return
+        try:
+            status, steps, outputs, error = run_steps(flow, trigger_id, payload, progress=lambda s, st, e: update_run(run_id, s, st, e), run_id=run_id)
+        except Cancelled:
+            update_run(run_id, "cancelled", [], "Abgebrochen", finish=True)
+            return
+        update_run(run_id, status, steps, error, finish=True, result=compute_result(flow, outputs, steps))
 
 
 def start_run(flow, trigger_type="manual", payload=None, trigger_id=None):
@@ -508,10 +745,20 @@ def start_run(flow, trigger_type="manual", payload=None, trigger_id=None):
     return run_id
 
 
+def parse_run(row):
+    return dict(row) | {"steps": json.loads(row["steps"]), "result": json.loads(row["result"]) if row["result"] else None}
+
+
 def runs_for(flow_id):
     with database() as db:
         rows = db.execute("SELECT * FROM runs WHERE flow_id=? ORDER BY started DESC LIMIT 30", (flow_id,)).fetchall()
-    return [dict(r) | {"steps": json.loads(r["steps"])} for r in rows]
+    return [parse_run(r) for r in rows]
+
+
+def get_run(run_id):
+    with database() as db:
+        row = db.execute("SELECT * FROM runs WHERE id=?", (run_id,)).fetchone()
+    return parse_run(row) if row else None
 
 
 def scheduler(stop):
@@ -527,19 +774,30 @@ def scheduler(stop):
                     continue
                 key = flow["id"] + ":" + node["id"]
                 present.add(key)
+                cfg = node.get("config", {})
                 try:
-                    interval = min(max(float(node.get("config", {}).get("interval", 60)), 5), 86400)
-                except (ValueError, TypeError):
-                    print(f"Ungültiges Intervall in Flow {flow['id']}", file=sys.stderr)
-                    continue
-                if key not in due:
-                    due[key] = time.monotonic() + interval
-                if time.monotonic() >= due[key]:
-                    try:
-                        start_run(flow, "schedule", {"scheduled_at": now()}, node["id"])
-                    except Exception as error:
-                        print("Zeitplanfehler:", error, file=sys.stderr)
-                    due[key] = time.monotonic() + interval
+                    if str(cfg.get("mode") or "interval") == "cron":
+                        expr = str(cfg.get("cron") or "").strip()
+                        if key not in due:
+                            due[key] = cron_next(expr)
+                        if time.time() >= due[key]:
+                            try:
+                                start_run(flow, "schedule", {"scheduled_at": now()}, node["id"])
+                            except Exception as error:
+                                print("Zeitplanfehler:", error, file=sys.stderr)
+                            due[key] = cron_next(expr)
+                    else:
+                        interval = min(max(float(cfg.get("interval", 60)), 5), 86400)
+                        if key not in due:
+                            due[key] = time.monotonic() + interval
+                        if time.monotonic() >= due[key]:
+                            try:
+                                start_run(flow, "schedule", {"scheduled_at": now()}, node["id"])
+                            except Exception as error:
+                                print("Zeitplanfehler:", error, file=sys.stderr)
+                            due[key] = time.monotonic() + interval
+                except (ValueError, TypeError) as error:
+                    print(f"Ungültiger Zeitplan in Flow {flow['id']}: {error}", file=sys.stderr)
         due = {k: v for k, v in due.items() if k in present}
 
 
@@ -580,6 +838,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, {"desktop_mode": DESKTOP_MODE})
             if path == "/api/flows":
                 return self.reply(200, list_flows())
+            if path.startswith("/api/flows/") and path.endswith("/versions"):
+                return self.reply(200, flow_versions(path.split("/")[3]))
             if path.startswith("/api/flows/"):
                 flow = get_flow(path.split("/")[3])
                 return self.reply(200 if flow else 404, flow or {"error": "Flow nicht gefunden"})
@@ -625,15 +885,47 @@ class Handler(BaseHTTPRequestHandler):
                 trigger = next((n for n in flow["nodes"] if n["type"] == "webhook" and parts[4] and secrets.compare_digest(str(n.get("config", {}).get("token", "")), parts[4])), None) if flow else None
                 if not flow or not flow.get("enabled") or not trigger:
                     return self.reply(404, {"error": "Webhook nicht gefunden oder deaktiviert"})
-                return self.reply(202, {"run_id": start_run(flow, "webhook", self.body(), trigger["id"])})
+                run_id = start_run(flow, "webhook", self.body(), trigger["id"])
+                if str(trigger.get("config", {}).get("respond") or "none") == "result":
+                    run, deadline = None, time.time() + 120
+                    while time.time() < deadline:
+                        run = get_run(run_id)
+                        if run and run["status"] not in ("queued", "running"):
+                            break
+                        time.sleep(0.2)
+                    return self.reply(200, {"run_id": run_id, "status": run["status"] if run else "running", "result": run.get("result") if run else None, "error": run.get("error") if run else None})
+                return self.reply(202, {"run_id": run_id})
             if not self.secure():
                 return
             if path == "/api/shutdown" and DESKTOP_MODE:
                 self.reply(200, {"stopping": True})
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
+            parts = path.split("/")
+            if len(parts) == 7 and parts[1] == "api" and parts[2] == "flows" and parts[4] == "versions" and parts[6] == "restore":
+                return self.reply(200, restore_version(parts[3], parts[5]))
             if path == "/api/flows":
                 return self.reply(200, save_flow(self.body()))
+            if path == "/api/test-node":
+                data = self.body()
+                node = data.get("node")
+                if not isinstance(node, dict) or node.get("type") not in NODE_TYPES:
+                    raise ValueError("Unbekannter Knotentyp")
+                node = {"id": "test", "type": node["type"], "name": str(node.get("name") or node["type"])[:80], "config": node.get("config") if isinstance(node.get("config"), dict) else {}}
+                value = data.get("input", {})
+                context = {"input": value, "trigger": value, "nodes": {}, "env": dict(os.environ), "_depth": 0}
+                return self.reply(200, {"output": jsonable(execute_node(node, value, context))})
+            if path.startswith("/api/runs/") and path.endswith("/cancel"):
+                run_id = path.split("/")[3]
+                run = get_run(run_id)
+                if not run:
+                    return self.reply(404, {"error": "Lauf nicht gefunden"})
+                if run["status"] not in ("queued", "running"):
+                    return self.reply(409, {"error": "Lauf ist bereits beendet"})
+                cancel_run(run_id)
+                if run["status"] == "queued":
+                    update_run(run_id, "cancelled", [], "Abgebrochen", finish=True)
+                return self.reply(200, {"cancelled": run_id})
             if path == "/api/assistant/generate":
                 data = self.body()
                 return self.reply(200, generate_flow(data.get("description", ""), data.get("provider", ""), data.get("model", "")))

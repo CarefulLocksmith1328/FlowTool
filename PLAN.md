@@ -45,10 +45,10 @@ Diese Rollen beschreiben Verantwortlichkeiten; die Umsetzung erfolgt in diesem P
 
 | Bereich | In diesem Paket | Ausbau |
 | --- | --- | --- |
-| Flows | Visueller Editor, Verzweigungen, Datenübergabe, Import/Export | Subflows, Schleifen, Versionsvergleich, Debugger |
-| Trigger | Manuell, Webhook, Intervall | Cron-Kalender, app-spezifische Events, Trigger-Katalog |
+| Flows | Visueller Editor, Verzweigungen, Datenübergabe, Import/Export, parallele Zweige, Retry/Backoff, Fehler-Pfade, Subflows, Versionierung mit Wiederherstellung, Knoten-Einzeltest | Schleifen, Versionsvergleich, schrittweiser Debugger |
+| Trigger | Manuell, Webhook (202 oder Ergebnis-Antwort), Intervall, Cron-Ausdruck | app-spezifische Events, Trigger-Katalog |
 | Integrationen | HTTP, OpenAI-kompatible LLMs, Claude Messages API, Mistral AI, GitHub/Git, Docker, Python, JavaScript | OAuth, Connector-SDK, App-Katalog |
-| Betrieb | SQLite, Laufhistorie, Knotenresultate | Queue, Retry, Worker, Skalierung, Benachrichtigungen |
+| Betrieb | SQLite, Laufhistorie mit Endergebnis, Warteschlange (4 gleichzeitige Läufe), parallele Knotenausführung (8), Abbrechen laufender Läufe | externe Queue, Worker, Skalierung, Benachrichtigungen |
 | Zugang | Loopback, Sitzungstoken, Schlüssel nur im Arbeitsspeicher | OS-Schlüsselbund, Rollen und Benutzerverwaltung |
 
 Die übrigen n8n-Funktionen sind geplante Erweiterungen und in dieser Version nicht implementiert.
