@@ -319,6 +319,72 @@ class LocalFlowTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_host_header_rejected(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_port
+        try:
+            for host, expected in ((f"127.0.0.1:{port}", 200), (f"localhost:{port}", 200), (f"evil.example:{port}", 403), ("127.0.0.1", 403)):
+                request = urllib.request.Request(f"http://127.0.0.1:{port}/", headers={"Host": host})
+                try:
+                    with urllib.request.urlopen(request) as response:
+                        status, body = response.status, response.read()
+                except urllib.error.HTTPError as error:
+                    status, body = error.code, error.read()
+                self.assertEqual(status, expected, host)
+                if expected == 403:
+                    self.assertNotIn(app.TOKEN.encode(), body)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_env_allowlist(self):
+        with patch.dict(os.environ, {"AWS_SECRET_KEY": "top", "FLOW_API": "ok", "UI_SET_KEY": "ui"}):
+            app.UI_CREDENTIALS.add("UI_SET_KEY")
+            try:
+                env = app.flow_env()
+            finally:
+                app.UI_CREDENTIALS.discard("UI_SET_KEY")
+        self.assertEqual(env.get("FLOW_API"), "ok")
+        self.assertEqual(env.get("UI_SET_KEY"), "ui")
+        self.assertNotIn("AWS_SECRET_KEY", env)
+        node = {"id": "n", "type": "llm", "name": "L", "config": {"provider": "mistral", "key_env": "AWS_SECRET_KEY", "prompt": "x"}}
+        with patch.dict(os.environ, {"AWS_SECRET_KEY": "top"}), patch.object(app, "http_request") as request:
+            with self.assertRaises(ValueError):
+                app.execute_node(node, {}, {"input": {}})
+            request.assert_not_called()
+
+    def test_cancel_keeps_steps_and_reaper(self):
+        slow = app.save_flow({"name": "Langsam", "enabled": True, "nodes": [
+            {"id": "start", "type": "manual", "name": "Start", "config": {}},
+            {"id": "wait", "type": "delay", "name": "Warten", "config": {"seconds": "30"}},
+        ], "edges": [{"from": "start", "to": "wait"}]})
+        run_id = app.start_run(slow, payload={})
+        for _ in range(50):
+            time.sleep(0.1)
+            if len(app.get_run(run_id)["steps"]) >= 1:
+                break
+        app.cancel_run(run_id)
+        run = self.wait_for(slow["id"])
+        self.assertEqual(run["status"], "cancelled")
+        self.assertTrue(run["steps"], "bisherige Schritte gehen beim Abbruch nicht verloren")
+        self.assertNotIn(run_id, app.CANCELLED)
+        with app.database() as db:
+            db.execute("INSERT INTO runs(id,flow_id,status,trigger,steps,started) VALUES('orphan',?,'running','manual','[]',?)", (slow["id"], app.now()))
+        self.assertEqual(app.reap_orphaned_runs(), 1)
+        self.assertEqual(app.get_run("orphan")["status"], "error")
+
+    def test_run_flow_unexpected_error_marks_run(self):
+        flow = app.save_flow(self.sample())
+        run_id = app.uid()
+        with app.database() as db:
+            db.execute("INSERT INTO runs(id,flow_id,status,trigger,steps,started) VALUES(?,?,?,?,?,?)", (run_id, flow["id"], "queued", "manual", "[]", app.now()))
+        with patch.object(app, "run_steps", side_effect=RuntimeError("boom")):
+            app.run_flow(flow, run_id, flow["nodes"][0]["id"], {})
+        run = app.get_run(run_id)
+        self.assertEqual(run["status"], "error")
+        self.assertIn("boom", run["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
