@@ -25,6 +25,8 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+__version__ = "1.2.0"
+
 ROOT = Path(__file__).resolve().parent
 DATA = (Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "FlowTool"
         if os.name == "nt" and getattr(sys, "frozen", False) else ROOT / "data")
@@ -41,6 +43,11 @@ MAX_PARALLEL_NODES = 8
 SUBFLOW_MAX_DEPTH = 5
 MAX_VERSIONS = 50
 MAX_STEP_CHARS = 100_000
+EXPORT_FORMAT = "flowtool-export"
+EXPORT_VERSION = 1
+MAX_IMPORT_FLOWS = 200
+UI_CREDENTIALS = set()
+ENV_PREFIX = "FLOW_"
 EXPR = re.compile(r"{{\s*([^{}]+?)\s*}}")
 NODE_TYPES = {"manual", "webhook", "schedule", "text", "set", "condition", "http", "llm", "script", "github", "docker", "delay", "subflow", "output"}
 FLOW_DRAFT_SCHEMA = {
@@ -62,6 +69,15 @@ FLOW_DRAFT_SCHEMA = {
     "required": ["name", "notes", "nodes", "edges"],
 }
 FLOW_ASSISTANT_INSTRUCTIONS = """Erstelle einen ausführbaren Entwurf für Local Flow Studio als JSON. Beginne mit genau einem Startknoten (normalerweise manual). Verwende nur unterstützte Typen: manual, webhook, schedule, text, set, condition, http, llm, script, github, docker, delay, subflow, output. Jeder Knoten erhält eine kurze eindeutige ID, einen verständlichen Namen und config_json als JSON-Objekt im String. Verbinde die Knoten zu einem gerichteten azyklischen Graphen. Verwende bei Bedingungs-Ausgängen branch true oder false, sonst true. Konfiguration: text {\"value\":\"...\"}; set {\"value\":\"{\\\"feld\\\":\\\"wert\\\"}\"}; condition {\"left\":\"{{input.feld}}\",\"operator\":\"equals\",\"right\":\"...\"}; http {\"url\":\"https://...\",\"method\":\"GET\"}; llm {\"provider\":\"openai\" oder \"anthropic\",\"prompt\":\"{{input.text}}\"}; output {}. Für fehlende Details nutze Platzhalter und erkläre sie in notes. Keine echten Geheimnisse in die Konfiguration schreiben. Erzeuge keine Ausführung; der Nutzer prüft den Entwurf vor dem Speichern und Starten."""
+
+
+def env_allowed(name):
+    """Nur FLOW_*-Variablen und in der UI gesetzte Schlüssel sind für Flows lesbar."""
+    return str(name).startswith(ENV_PREFIX) or name in UI_CREDENTIALS
+
+
+def flow_env():
+    return {k: v for k, v in os.environ.items() if env_allowed(k)}
 
 
 def now():
@@ -177,6 +193,74 @@ def list_flows():
     with database() as db:
         rows = db.execute("SELECT id,name,body,updated FROM flows ORDER BY updated DESC").fetchall()
     return [{"id": r["id"], "name": r["name"], "enabled": json.loads(r["body"]).get("enabled", False), "updated": r["updated"]} for r in rows]
+
+
+def export_flows(ids=None, include_tokens=False):
+    """Alle (oder ausgewählte) Flows als portables Paket. Webhook-Token werden standardmäßig entfernt."""
+    with database() as db:
+        rows = db.execute("SELECT body FROM flows ORDER BY name COLLATE NOCASE").fetchall()
+    wanted = set(ids) if ids else None
+    flows = []
+    for row in rows:
+        flow = json.loads(row["body"])
+        if wanted is not None and flow.get("id") not in wanted:
+            continue
+        if not include_tokens:
+            for node in flow.get("nodes", []):
+                if node.get("type") == "webhook" and isinstance(node.get("config"), dict):
+                    node["config"].pop("token", None)
+        flows.append(flow)
+    return {"format": EXPORT_FORMAT, "version": EXPORT_VERSION, "app": "FlowTool", "app_version": __version__,
+            "exported": now(), "includes_tokens": bool(include_tokens), "flows": flows}
+
+
+def import_flows(data):
+    """Importiert ein Export-Paket, eine Liste oder einen einzelnen Flow.
+
+    Jeder Flow erhält eine neue ID, wird deaktiviert importiert und bekommt neue Webhook-Token.
+    Subflow-Verweise innerhalb des Pakets werden auf die neuen IDs umgeschrieben. Es wird
+    alles oder nichts gespeichert: Ist ein Flow ungültig, wird keiner übernommen.
+    """
+    if isinstance(data, dict) and "flows" in data:
+        if data.get("format", EXPORT_FORMAT) != EXPORT_FORMAT:
+            raise ValueError("Unbekanntes Exportformat")
+        if int(data.get("version") or 1) > EXPORT_VERSION:
+            raise ValueError("Export stammt aus einer neueren FlowTool-Version; bitte FlowTool aktualisieren")
+        items = data["flows"]
+    elif isinstance(data, dict) and "nodes" in data:
+        items = [data]
+    else:
+        items = data
+    if not isinstance(items, list) or not items:
+        raise ValueError("Keine Flows im Import gefunden")
+    if len(items) > MAX_IMPORT_FLOWS:
+        raise ValueError(f"Zu viele Flows in einem Import (max. {MAX_IMPORT_FLOWS})")
+    items = json.loads(json.dumps(items))
+    mapping = {}
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("Ungültiger Flow im Import")
+        new_id = uid()
+        if item.get("id"):
+            mapping[str(item["id"])] = new_id
+        item["_new_id"] = new_id
+    prepared = []
+    for index, item in enumerate(items, 1):
+        item["id"] = item.pop("_new_id")
+        item["enabled"] = False
+        for node in item.get("nodes") or []:
+            config = node.get("config") if isinstance(node, dict) else None
+            if not isinstance(config, dict):
+                continue
+            if node.get("type") == "webhook":
+                config.pop("token", None)
+            if node.get("type") == "subflow" and str(config.get("flow_id") or "") in mapping:
+                config["flow_id"] = mapping[str(config["flow_id"])]
+        try:
+            prepared.append(validate_flow(item))
+        except ValueError as error:
+            raise ValueError(f"Flow {index} ({str(item.get('name') or 'ohne Namen')[:60]}): {error}") from None
+    return [{"id": f["id"], "name": f["name"]} for f in (save_flow(f) for f in prepared)]
 
 
 def cron_field(expr, low, high):
@@ -463,6 +547,8 @@ def execute_node(node, value, context):
         if not base.startswith(("http://", "https://")):
             raise ValueError("Ungültige LLM-Basis-URL")
         variable = str(cfg.get("key_env") or default_key)
+        if variable != default_key and not env_allowed(variable):
+            raise ValueError(f"key_env {variable} ist nicht freigegeben (nur FLOW_* oder in der UI gesetzte Schlüssel)")
         key = os.getenv(variable, "")
         if provider != "openai" and not key:
             raise ValueError(f"API-Schlüssel fehlt: {variable} unter Verbindungen setzen")
@@ -564,7 +650,7 @@ def execute_node(node, value, context):
 
 
 class Cancelled(Exception):
-    pass
+    steps = ()
 
 
 RUN_SEM = threading.Semaphore(MAX_CONCURRENT_RUNS)
@@ -611,14 +697,15 @@ def edge_fires(edge, src_type, out, failed):
     return True
 
 
-def run_steps(flow, trigger_id, payload, depth=0, deadline=None, progress=None, run_id=None):
+def run_steps(flow, trigger_id, payload, depth=0, deadline=None, progress=None, run_id=None, steps_out=None):
     if trigger_id is None:
         trigger_id = next((n["id"] for n in flow["nodes"] if n["type"] in ("manual", "webhook", "schedule")), None)
     if trigger_id is None:
         raise ValueError("Füge zuerst einen Startknoten hinzu")
     nodes, incoming, outgoing, order = flow_order(flow)
     rank = {node_id: i for i, node_id in enumerate(order)}
-    outputs, failed, steps = {}, {}, []
+    outputs, failed = {}, {}
+    steps = steps_out if steps_out is not None else []
     active = {trigger_id}
     lock = threading.Lock()
     unhandled = []
@@ -658,7 +745,7 @@ def run_steps(flow, trigger_id, payload, depth=0, deadline=None, progress=None, 
         node = nodes[node_id]
         ins = inputs_for(node_id)
         value = payload if node_id == trigger_id else (ins[0] if len(ins) == 1 else ins)
-        context = {"input": value, "trigger": payload, "nodes": outputs, "env": dict(os.environ), "_depth": depth, "_is_cancelled": (lambda: bool(run_id and is_cancelled(run_id))) if run_id else None}
+        context = {"input": value, "trigger": payload, "nodes": outputs, "env": flow_env(), "_depth": depth, "_is_cancelled": (lambda: bool(run_id and is_cancelled(run_id))) if run_id else None}
         cfg = node.get("config", {})
         try:
             attempts = 1 + min(max(int(float(cfg.get("retry") or 0)), 0), 10)
@@ -752,12 +839,28 @@ def run_flow(flow, run_id, trigger_id, payload):
         if is_cancelled(run_id):
             update_run(run_id, "cancelled", [], "Abgebrochen", finish=True)
             return
+        collected = []
         try:
-            status, steps, outputs, error = run_steps(flow, trigger_id, payload, progress=lambda s, st, e: update_run(run_id, s, st, e), run_id=run_id)
+            status, steps, outputs, error = run_steps(flow, trigger_id, payload, progress=lambda s, st, e: update_run(run_id, s, st, e), run_id=run_id, steps_out=collected)
+            update_run(run_id, status, steps, error, finish=True, result=compute_result(flow, outputs, steps))
         except Cancelled:
-            update_run(run_id, "cancelled", [], "Abgebrochen", finish=True)
-            return
-        update_run(run_id, status, steps, error, finish=True, result=compute_result(flow, outputs, steps))
+            update_run(run_id, "cancelled", collected, "Abgebrochen", finish=True)
+        except Exception as error:
+            traceback.print_exc()
+            try:
+                update_run(run_id, "error", collected, f"Interner Fehler: {error}", finish=True)
+            except Exception:
+                traceback.print_exc()
+        finally:
+            with CANCEL_LOCK:
+                CANCELLED.discard(run_id)
+
+
+def reap_orphaned_runs():
+    """Läufe, die beim Serverende noch queued/running waren, können nie mehr fertig werden."""
+    with database() as db:
+        cur = db.execute("UPDATE runs SET status='error', error=?, finished=? WHERE status IN ('queued','running')", ("Server wurde während des Laufs beendet", now()))
+        return cur.rowcount
 
 
 def start_run(flow, trigger_type="manual", payload=None, trigger_id=None):
@@ -851,12 +954,18 @@ class Handler(BaseHTTPRequestHandler):
             raise ValueError("Anfrage zu groß")
         return json.loads(self.rfile.read(size) or b"{}")
 
+    def host_ok(self):
+        if self.headers.get("Host", "").lower() not in {f"{h}:{self.server.server_port}" for h in (HOST, "localhost")}:
+            self.reply(403, {"error": "Ungültiger Host"})
+            return False
+        return True
+
     def secure(self):
         origin = self.headers.get("Origin", "")
         if origin and origin != f"http://{HOST}:{self.server.server_port}":
             self.reply(403, {"error": "Fremder Ursprung"})
             return False
-        if self.headers.get("X-Flow-Token") != TOKEN:
+        if not secrets.compare_digest(self.headers.get("X-Flow-Token", "").encode("utf-8", "replace"), TOKEN.encode()):
             self.reply(403, {"error": "Sitzungsschlüssel fehlt"})
             return False
         return True
@@ -864,10 +973,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = urllib.parse.urlparse(self.path).path
         try:
+            if not self.host_ok():
+                return
             if path.startswith("/api/") and not self.secure():
                 return
             if path == "/api/meta":
-                return self.reply(200, {"desktop_mode": DESKTOP_MODE})
+                return self.reply(200, {"desktop_mode": DESKTOP_MODE, "version": __version__})
+            if path == "/api/export":
+                query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                ids = [i for i in ",".join(query.get("ids", [])).split(",") if i]
+                return self.reply(200, export_flows(ids or None, query.get("tokens", ["0"])[0] == "1"))
             if path == "/api/flows":
                 return self.reply(200, list_flows())
             if path.startswith("/api/flows/") and path.endswith("/versions"):
@@ -909,6 +1024,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urllib.parse.urlparse(self.path).path
         try:
+            if not path.startswith("/api/webhook/") and not self.host_ok():
+                return
             if path.startswith("/api/webhook/"):
                 parts = path.split("/")
                 if len(parts) != 5:
@@ -938,6 +1055,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, restore_version(parts[3], parts[5]))
             if path == "/api/flows":
                 return self.reply(200, save_flow(self.body()))
+            if path == "/api/import":
+                return self.reply(200, {"imported": import_flows(self.body())})
             if path == "/api/test-node":
                 data = self.body()
                 node = data.get("node")
@@ -945,7 +1064,7 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("Unbekannter Knotentyp")
                 node = {"id": "test", "type": node["type"], "name": str(node.get("name") or node["type"])[:80], "config": node.get("config") if isinstance(node.get("config"), dict) else {}}
                 value = data.get("input", {})
-                context = {"input": value, "trigger": value, "nodes": {}, "env": dict(os.environ), "_depth": 0}
+                context = {"input": value, "trigger": value, "nodes": {}, "env": flow_env(), "_depth": 0}
                 return self.reply(200, {"output": jsonable(execute_node(node, value, context))})
             if path.startswith("/api/runs/") and path.endswith("/cancel"):
                 run_id = path.split("/")[3]
@@ -967,6 +1086,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,60}(?:_KEY|_TOKEN)", name) or not value or len(value) > 8000:
                     raise ValueError("Variablenname muss mit _KEY oder _TOKEN enden; Wert darf nicht leer sein")
                 os.environ[name] = value
+                UI_CREDENTIALS.add(name)
                 return self.reply(200, {"name": name, "set": True})
             if path.startswith("/api/run/"):
                 flow = get_flow(path.split("/")[3])
@@ -990,7 +1110,7 @@ class Handler(BaseHTTPRequestHandler):
             self.reply(400, {"error": str(error)})
 
     def do_DELETE(self):
-        if not self.secure():
+        if not self.host_ok() or not self.secure():
             return
         path = urllib.parse.urlparse(self.path).path
         if path.startswith("/api/flows/"):
@@ -1004,8 +1124,25 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=PORT)
+    parser.add_argument("--export", metavar="DATEI", help="alle Flows als JSON-Paket exportieren und beenden ('-' = stdout)")
+    parser.add_argument("--with-tokens", action="store_true", help="beim Export Webhook-Token mitschreiben (vertraulich behandeln)")
+    parser.add_argument("--import", dest="import_file", metavar="DATEI", help="Flows aus einer Export-Datei importieren und beenden")
+    parser.add_argument("--version", action="version", version=f"FlowTool {__version__}")
     args = parser.parse_args()
     connect().close()
+    if args.export:
+        text = json.dumps(export_flows(include_tokens=args.with_tokens), ensure_ascii=False, indent=2)
+        if args.export == "-":
+            print(text)
+        else:
+            Path(args.export).write_text(text, encoding="utf-8")
+            print(f"Exportiert: {args.export}")
+        return
+    if args.import_file:
+        for item in import_flows(json.loads(Path(args.import_file).read_text(encoding="utf-8"))):
+            print(f"Importiert (deaktiviert): {item['name']} -> {item['id']}")
+        return
+    reap_orphaned_runs()
     stop = threading.Event()
     threading.Thread(target=scheduler, args=(stop,), daemon=True).start()
     server = ThreadingHTTPServer((HOST, args.port), Handler)

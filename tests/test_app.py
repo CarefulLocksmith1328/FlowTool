@@ -319,6 +319,150 @@ class LocalFlowTests(unittest.TestCase):
             server.shutdown()
             server.server_close()
 
+    def test_host_header_rejected(self):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        port = server.server_port
+        try:
+            for host, expected in ((f"127.0.0.1:{port}", 200), (f"localhost:{port}", 200), (f"evil.example:{port}", 403), ("127.0.0.1", 403)):
+                request = urllib.request.Request(f"http://127.0.0.1:{port}/", headers={"Host": host})
+                try:
+                    with urllib.request.urlopen(request) as response:
+                        status, body = response.status, response.read()
+                except urllib.error.HTTPError as error:
+                    status, body = error.code, error.read()
+                self.assertEqual(status, expected, host)
+                if expected == 403:
+                    self.assertNotIn(app.TOKEN.encode(), body)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_env_allowlist(self):
+        with patch.dict(os.environ, {"AWS_SECRET_KEY": "top", "FLOW_API": "ok", "UI_SET_KEY": "ui"}):
+            app.UI_CREDENTIALS.add("UI_SET_KEY")
+            try:
+                env = app.flow_env()
+            finally:
+                app.UI_CREDENTIALS.discard("UI_SET_KEY")
+        self.assertEqual(env.get("FLOW_API"), "ok")
+        self.assertEqual(env.get("UI_SET_KEY"), "ui")
+        self.assertNotIn("AWS_SECRET_KEY", env)
+        node = {"id": "n", "type": "llm", "name": "L", "config": {"provider": "mistral", "key_env": "AWS_SECRET_KEY", "prompt": "x"}}
+        with patch.dict(os.environ, {"AWS_SECRET_KEY": "top"}), patch.object(app, "http_request") as request:
+            with self.assertRaises(ValueError):
+                app.execute_node(node, {}, {"input": {}})
+            request.assert_not_called()
+
+    def test_cancel_keeps_steps_and_reaper(self):
+        slow = app.save_flow({"name": "Langsam", "enabled": True, "nodes": [
+            {"id": "start", "type": "manual", "name": "Start", "config": {}},
+            {"id": "wait", "type": "delay", "name": "Warten", "config": {"seconds": "30"}},
+        ], "edges": [{"from": "start", "to": "wait"}]})
+        run_id = app.start_run(slow, payload={})
+        for _ in range(50):
+            time.sleep(0.1)
+            if len(app.get_run(run_id)["steps"]) >= 1:
+                break
+        app.cancel_run(run_id)
+        run = self.wait_for(slow["id"])
+        self.assertEqual(run["status"], "cancelled")
+        self.assertTrue(run["steps"], "bisherige Schritte gehen beim Abbruch nicht verloren")
+        self.assertNotIn(run_id, app.CANCELLED)
+        with app.database() as db:
+            db.execute("INSERT INTO runs(id,flow_id,status,trigger,steps,started) VALUES('orphan',?,'running','manual','[]',?)", (slow["id"], app.now()))
+        self.assertEqual(app.reap_orphaned_runs(), 1)
+        self.assertEqual(app.get_run("orphan")["status"], "error")
+
+    def test_run_flow_unexpected_error_marks_run(self):
+        flow = app.save_flow(self.sample())
+        run_id = app.uid()
+        with app.database() as db:
+            db.execute("INSERT INTO runs(id,flow_id,status,trigger,steps,started) VALUES(?,?,?,?,?,?)", (run_id, flow["id"], "queued", "manual", "[]", app.now()))
+        with patch.object(app, "run_steps", side_effect=RuntimeError("boom")):
+            app.run_flow(flow, run_id, flow["nodes"][0]["id"], {})
+        run = app.get_run(run_id)
+        self.assertEqual(run["status"], "error")
+        self.assertIn("boom", run["error"])
+
+    def export_fixture(self):
+        child = app.save_flow({"name": "Kind", "enabled": True, "nodes": [
+            {"id": "s", "type": "webhook", "name": "Hook", "config": {"token": "geheim-token-123"}},
+            {"id": "t", "type": "text", "name": "T", "config": {"value": "hallo"}}], "edges": [{"from": "s", "to": "t"}]})
+        parent = app.save_flow({"name": "Eltern", "enabled": True, "nodes": [
+            {"id": "s", "type": "manual", "name": "Start", "config": {}},
+            {"id": "sub", "type": "subflow", "name": "Sub", "config": {"flow_id": child["id"]}}], "edges": [{"from": "s", "to": "sub"}]})
+        return child, parent
+
+    def test_export_bundle_strips_tokens_by_default(self):
+        child, parent = self.export_fixture()
+        bundle = app.export_flows()
+        self.assertEqual(bundle["format"], "flowtool-export")
+        self.assertEqual(bundle["app_version"], app.__version__)
+        self.assertFalse(bundle["includes_tokens"])
+        self.assertEqual({f["name"] for f in bundle["flows"]}, {"Kind", "Eltern"})
+        self.assertNotIn("geheim-token-123", json.dumps(bundle))
+        self.assertIn("geheim-token-123", json.dumps(app.export_flows(include_tokens=True)))
+        self.assertEqual([f["id"] for f in app.export_flows([parent["id"]])["flows"]], [parent["id"]])
+        self.assertEqual(app.get_flow(child["id"])["nodes"][0]["config"]["token"], "geheim-token-123", "Export verändert gespeicherte Flows nicht")
+
+    def test_import_bundle_remaps_ids_and_subflows(self):
+        self.export_fixture()
+        bundle = app.export_flows(include_tokens=True)
+        imported = app.import_flows(bundle)
+        self.assertEqual(len(imported), 2)
+        self.assertEqual(len(app.list_flows()), 4)
+        new = {i["name"]: app.get_flow(i["id"]) for i in imported}
+        old_ids = {f["id"] for f in bundle["flows"]}
+        self.assertTrue(all(f["id"] not in old_ids and not f["enabled"] for f in new.values()))
+        self.assertEqual(new["Eltern"]["nodes"][1]["config"]["flow_id"], new["Kind"]["id"])
+        token = new["Kind"]["nodes"][0]["config"]["token"]
+        self.assertTrue(token and token != "geheim-token-123", "Import vergibt neue Webhook-Token")
+        new["Eltern"]["enabled"] = True
+        app.start_run(app.save_flow(new["Eltern"]))
+        self.assertEqual(self.wait_for(new["Eltern"]["id"])["status"], "success")
+
+    def test_import_single_flow_and_rejects_invalid_atomically(self):
+        self.assertEqual(len(app.import_flows(self.sample())), 1)
+        broken = self.sample()
+        broken["edges"].append({"from": "yes", "to": "start"})
+        with self.assertRaisesRegex(ValueError, "Flow 2"):
+            app.import_flows({"format": "flowtool-export", "version": 1, "flows": [self.sample(), broken]})
+        self.assertEqual(len(app.list_flows()), 1, "bei Fehler wird nichts importiert")
+        with self.assertRaisesRegex(ValueError, "neueren"):
+            app.import_flows({"format": "flowtool-export", "version": 99, "flows": [self.sample()]})
+        with self.assertRaisesRegex(ValueError, "Exportformat"):
+            app.import_flows({"format": "anderes-tool", "flows": [self.sample()]})
+
+    def test_export_import_api_and_cli(self):
+        self.export_fixture()
+        server = ThreadingHTTPServer(("127.0.0.1", 0), app.Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{server.server_port}"
+        headers = {"X-Flow-Token": app.TOKEN, "Content-Type": "application/json"}
+        try:
+            with self.assertRaises(urllib.error.HTTPError) as rejection:
+                urllib.request.urlopen(base + "/api/export")
+            self.assertEqual(rejection.exception.code, 403)
+            with urllib.request.urlopen(urllib.request.Request(base + "/api/export", headers=headers)) as response:
+                bundle = json.loads(response.read())
+            self.assertEqual(len(bundle["flows"]), 2)
+            request = urllib.request.Request(base + "/api/import", data=json.dumps(bundle).encode(), headers=headers, method="POST")
+            with urllib.request.urlopen(request) as response:
+                self.assertEqual(len(json.loads(response.read())["imported"]), 2)
+            with urllib.request.urlopen(urllib.request.Request(base + "/api/meta", headers=headers)) as response:
+                self.assertEqual(json.loads(response.read())["version"], app.__version__)
+        finally:
+            server.shutdown()
+            server.server_close()
+        target = Path(self.temp.name) / "export.json"
+        with patch("sys.argv", ["app.py", "--export", str(target)]), patch("builtins.print"):
+            app.main()
+        self.assertEqual(len(json.loads(target.read_text(encoding="utf-8"))["flows"]), 4)
+        with patch("sys.argv", ["app.py", "--import", str(target)]), patch("builtins.print"):
+            app.main()
+        self.assertEqual(len(app.list_flows()), 8)
+
 
 if __name__ == "__main__":
     unittest.main()

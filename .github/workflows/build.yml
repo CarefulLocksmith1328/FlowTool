@@ -1,0 +1,85 @@
+name: Build & Release
+# Baut bei jedem Push/PR die exportfähigen Pakete aus dem aktuellen Stand:
+#  - FlowTool-Portable (Quellcode-ZIP, Windows/macOS/Linux, braucht Python 3.10+)
+#  - FlowTool-Windows (installierbare exe-App ohne Python, mit PyInstaller auf Windows gebaut)
+# Ein Tag v* (z. B. v1.2.0) veröffentlicht beide als GitHub-Release.
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  portable:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tests
+        run: python3 -m unittest discover -s tests
+      - name: Portables Paket bauen
+        run: python3 build_portable.py
+      - name: Paket entpacken und starten (Smoke-Test)
+        run: |
+          mkdir smoke && cd smoke && unzip -q ../downloads/FlowTool-Windows-Portable.zip
+          python3 app.py --version
+          python3 app.py --port 8799 & PID=$!
+          for i in $(seq 1 30); do curl -sf http://127.0.0.1:8799/ >/dev/null && break; sleep 0.5; done
+          curl -sf http://127.0.0.1:8799/ | grep -q "LOCAL FLOW"
+          kill $PID
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FlowTool-Portable
+          path: downloads/FlowTool-Windows-Portable.zip
+          if-no-files-found: error
+
+  windows-exe:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Tests
+        run: python -m unittest discover -s tests
+      - name: Build-Abhängigkeiten
+        run: python -m pip install -r requirements-build.txt
+      - name: Windows-App bauen
+        run: python build_windows.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FlowTool-Windows
+          path: downloads/FlowTool-Windows.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [portable, windows-exe]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tag passt zur App-Version
+        run: |
+          VERSION=$(python3 -c "import app; print(app.__version__)")
+          test "v$VERSION" = "$GITHUB_REF_NAME" || { echo "Tag $GITHUB_REF_NAME != app.__version__ $VERSION"; exit 1; }
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+      - name: Release veröffentlichen
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          V="$GITHUB_REF_NAME"
+          cp dist/FlowTool-Portable/FlowTool-Windows-Portable.zip "FlowTool-$V-Portable.zip"
+          cp dist/FlowTool-Windows/FlowTool-Windows.zip "FlowTool-$V-Windows.zip"
+          gh release create "$V" "FlowTool-$V-Portable.zip" "FlowTool-$V-Windows.zip" \
+            --title "FlowTool $V" --generate-notes

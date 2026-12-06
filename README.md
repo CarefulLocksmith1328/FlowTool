@@ -2,18 +2,24 @@
 
 Ein lokal laufender visueller Flow-Editor für Automationen, ChatGPT, Claude, GitHub, Docker und Skripte. Flows können manuell oder mit dem KI-Assistenten als Entwurf angelegt werden.
 
-## Windows installieren
+## Herunterladen und installieren
 
-**Variante A – portables Paket (aktuell, mit Python 3.10+ auf dem Zielrechner):**
-1. [`FlowTool-Windows-Portable.zip`](downloads/FlowTool-Windows-Portable.zip) herunterladen und vollständig entpacken.
-2. `start-windows.bat` doppelklicken (nutzt `py -3` oder `python`). Danach `http://127.0.0.1:8765` im Browser öffnen.
-3. Daten liegen im lokalen Ordner `data/` neben der App.
+Fertige Pakete werden bei jedem Push von GitHub Actions aus dem aktuellen Stand gebaut (Workflow **Build & Release**). Veröffentlichte Versionen liegen unter **[Releases](https://github.com/CarefulLocksmith1328/FlowTool/releases)**:
 
-**Variante B – installierbare App ohne Python (exe):** Die alte exe-ZIP liegt als veralteter Stand unter [`downloads/legacy/FlowTool-Windows.zip`](downloads/legacy/FlowTool-Windows.zip) — nicht weitergeben. Welche Datei weitergeben: siehe [`downloads/README.md`](downloads/README.md). Für einen aktuellen exe-Stand auf einem Windows-Rechner Für einen aktuellen Stand auf einem Windows-Rechner `python -m pip install -r requirements-build.txt` und danach `python build_windows.py` ausführen (erzeugt eine neue `downloads/FlowTool-Windows.zip`). Danach wie bisher: ZIP entpacken, `Install-FlowTool.cmd` doppelklicken — installiert ohne Administratorrechte unter `%LOCALAPPDATA%\Programs\FlowTool` mit Verknüpfungen, FlowTool starten, **FlowTool beenden** in der Seitenleiste schließt den Server. Eigene Flows liegen dauerhaft unter `%LOCALAPPDATA%\FlowTool\flows.db`. Python-Skript-Knoten benötigen ein separat installiertes Python; Git, Docker und JavaScript benötigen ihre jeweiligen Programme.
+| Paket | Für | Voraussetzung |
+| --- | --- | --- |
+| `FlowTool-vX.Y.Z-Windows.zip` | Windows, installierbare App | keine (Python ist eingebaut) |
+| `FlowTool-vX.Y.Z-Portable.zip` | Windows, macOS, Linux | Python 3.10+ |
 
-Das portable Paket (Variante A) kann auf jedem OS gebaut werden: `python build_portable.py`.
+**Windows-App (exe):** ZIP vollständig entpacken, `Install-FlowTool.cmd` doppelklicken. Installiert ohne Administratorrechte unter `%LOCALAPPDATA%\Programs\FlowTool` mit Verknüpfungen; **FlowTool beenden** in der Seitenleiste schließt den Server. Eigene Flows liegen dauerhaft unter `%LOCALAPPDATA%\FlowTool\flows.db`. Python-Skript-Knoten benötigen ein separat installiertes Python; Git, Docker und JavaScript ihre jeweiligen Programme.
 
-**Aus dem Quellcode starten:** Python 3.10+ installieren, unter Windows `start-windows.bat` öffnen oder `python app.py` ausführen. Unter macOS/Linux `python3 app.py`. Danach `http://127.0.0.1:8765` öffnen. Dabei liegen die Daten im lokalen Ordner `data/`.
+**Portables Paket:** ZIP entpacken, unter Windows `start-windows.bat`, unter macOS/Linux `./start-mac-linux.sh` starten, dann `http://127.0.0.1:8765` öffnen. Daten liegen im Ordner `data/` neben der App. Eine Kopie des aktuellen portablen Pakets liegt auch im Repository unter [`downloads/FlowTool-Windows-Portable.zip`](downloads/FlowTool-Windows-Portable.zip).
+
+Zwischenstände ohne Release: im Actions-Tab den letzten Lauf von **Build & Release** öffnen und die Artefakte `FlowTool-Windows` bzw. `FlowTool-Portable` herunterladen.
+
+**Aus dem Quellcode starten:** Python 3.10+ installieren, `python app.py` (Windows) bzw. `python3 app.py` (macOS/Linux) ausführen und `http://127.0.0.1:8765` öffnen. `python3 app.py --version` zeigt die Version.
+
+**Neue Version veröffentlichen:** `__version__` in `app.py` anheben, auf `main` mergen und einen Tag `vX.Y.Z` pushen. Der Workflow prüft, dass Tag und Version übereinstimmen, baut beide Pakete und legt das Release an.
 
 ## Flow mit ChatGPT oder Claude entwerfen
 
@@ -35,14 +41,29 @@ Die Beschreibung wird an den gewählten API-Anbieter übertragen. API-Schlüssel
 - **Versionen:** Jeder Speichervorgang legt eine Version an (max. 50 pro Flow). Über **Verlauf** im Editor lassen sich ältere Stände ansehen und wiederherstellen.
 - **Webhook-Antwort:** Webhook-Startknoten können mit `result` den Lauf abwarten und das Endergebnis als JSON-Antwort zurückgeben (statt sofort `202`).
 
+## Export und Import
+
+- **Einzelner Flow:** Im Editor **Export** lädt den geöffneten Flow als JSON. **Import** öffnet eine solche Datei im Editor (deaktiviert, noch nicht gespeichert).
+- **Alle Flows (Paket):** In der Seitenleiste neben „Deine Flows“ **⇩** lädt alle gespeicherten Flows als ein Paket `flowtool-export-DATUM.json` (Format `flowtool-export`, Version 1). Webhook-Token werden dabei **entfernt**, damit das Paket weitergegeben werden kann.
+- **Paket importieren:** **Import** im Editor erkennt ein Paket automatisch. Alle Flows werden mit neuen IDs **deaktiviert** angelegt, Webhook-Knoten bekommen neue Token, Subflow-Verweise innerhalb des Pakets werden auf die neuen IDs umgeschrieben. Ist ein Flow ungültig, wird nichts übernommen.
+- **Kommandozeile (Backup, Umzug, Automatisierung):**
+  - `python3 app.py --export flows.json` exportiert alle Flows (`-` schreibt nach stdout); `--with-tokens` schreibt Webhook-Token mit (dann vertraulich behandeln).
+  - `python3 app.py --import flows.json` importiert ein Paket oder einen einzelnen Flow.
+- **API:** `GET /api/export` (optional `?ids=a,b` und `?tokens=1`), `POST /api/import` mit dem Paket als JSON; beide brauchen den Sitzungsschlüssel `X-Flow-Token`.
+
+Pakete enthalten keine API-Schlüssel (die liegen nie in der Datenbank), wohl aber Prompts, URLs und Skripte der Flows.
+
 ## Flow manuell erstellen
 
 1. „Neuer Flow“ wählen oder die Vorlage „KI-Recherche“ laden.
 2. Knoten im Canvas hinzufügen und per Klick auf den Ausgang und dann auf den Eingang verbinden. Bei Bedingungen den Ausgang „Ja“ oder „Nein“ wählen.
-3. Knoten anklicken und rechts konfigurieren. Felder verstehen `{{trigger.name}}`, `{{input.text}}`, `{{nodes.KNOTEN_ID.text}}` und `{{env.MEIN_SCHLUESSEL}}`. Ein Feld, das nur einen Ausdruck enthält, übernimmt auch Zahlen und Objekte.
+3. Knoten anklicken und rechts konfigurieren. Felder verstehen `{{trigger.name}}`, `{{input.text}}`, `{{nodes.KNOTEN_ID.text}}` und `{{env.FLOW_MEIN_WERT}}`. Ein Feld, das nur einen Ausdruck enthält, übernimmt auch Zahlen und Objekte.
 4. „Speichern“ und „Flow starten“ wählen. Im Tab „Läufe“ erscheinen Ergebnisse und Fehler pro Knoten.
 
 ## Verbindungen
+
+**Umgebungsvariablen in Flows:** `{{env.NAME}}` sieht nur Variablen mit dem Präfix `FLOW_` (z. B. `FLOW_API_URL`) und Schlüssel, die in dieser Sitzung unter „Verbindungen“ gesetzt wurden. Andere Variablen des Betriebssystems sind für Flows unsichtbar. Wer bisher eine OS-Variable wie `MY_API_KEY` genutzt hat, benennt sie in `FLOW_MY_API_KEY` um oder setzt sie unter „Verbindungen“. Das gilt auch für das Feld `key_env` im LLM-Knoten.
+
 
 - **LLM:** Im LLM-Knoten den Anbieter auswählen. **OpenAI / kompatibel** verwendet `OPENAI_API_KEY` oder einen lokalen Endpoint wie Ollama (`http://127.0.0.1:11434/v1`, ohne Schlüssel). **Claude** verwendet `ANTHROPIC_API_KEY`, die Anthropic Messages API und eine konfigurierbare Grenze für Ausgabetoken. **Mistral AI** verwendet `MISTRAL_API_KEY` und die Chat Completions API. Schlüssel unter „Verbindungen“ für diese Sitzung eingeben; die Modell-ID und Basis-URL lassen sich im Knoten ändern. Bestehende Flows ohne Anbieterfeld bleiben OpenAI-kompatibel.
 - **GitHub:** Unter „Verbindungen“ `GITHUB_TOKEN` mit einem Token für diese Sitzung verbinden. Der Tab prüft den Zugriff und klont ein Repository in den lokalen Ordner `data/repos/`. Git muss installiert sein. Ein Git-Knoten arbeitet auf einem dieser Klone; `commit_push` schreibt und pusht ausdrücklich.
@@ -53,7 +74,7 @@ Die Beschreibung wird an den gewählten API-Anbieter übertragen. API-Schlüssel
 
 ## Sicherheit und Grenzen
 
-Die App bindet nur an `127.0.0.1`; alle API-Aufrufe außer Webhooks benötigen einen kurzlebigen Sitzungsschlüssel und prüfen bei vorhandenem `Origin`-Header den Ursprung. Webhooks verwenden eigene Token. Setze keine fremden Flows unbesehen in Gang: Skript-, Git- und Docker-Knoten können Dateien verändern. Schlüssel aus „Verbindungen“ bleiben bis zum Server-Neustart im Prozessspeicher; sie werden nicht in die Datenbank geschrieben. Verwende für HTTP-Zugangsdaten `{{env.NAME}}`, statt sie direkt in Felder zu schreiben. Exportierte Flows enthalten Konfiguration und Webhook-Token, daher Exporte vertraulich behandeln.
+Die App bindet nur an `127.0.0.1` und lehnt Anfragen mit fremdem `Host`-Header ab (Schutz gegen DNS-Rebinding); alle API-Aufrufe außer Webhooks benötigen einen kurzlebigen Sitzungsschlüssel und prüfen bei vorhandenem `Origin`-Header den Ursprung. Webhooks verwenden eigene Token. Setze keine fremden Flows unbesehen in Gang: Skript-, Git- und Docker-Knoten können Dateien verändern. Schlüssel aus „Verbindungen“ bleiben bis zum Server-Neustart im Prozessspeicher; sie werden nicht in die Datenbank geschrieben. Verwende für HTTP-Zugangsdaten `{{env.FLOW_NAME}}` oder einen unter „Verbindungen“ gesetzten Schlüssel, statt sie direkt in Felder zu schreiben. Der Einzel-Export aus dem Editor enthält Webhook-Token; das Paket-Export (⇩) entfernt sie. Exporte trotzdem nicht ungeprüft öffentlich teilen.
 
 Dies ist ein funktionsfähiger lokaler Stand mit Orchestrierungskern (Parallelität, Retry, Fehler-Pfade, Subflows, Cron, Versionierung), **keine vollständige n8n-Nachbildung**. Es fehlen unter anderem der große Connector-Katalog, OAuth, Secret-Vault, kollaborative Rollen, Distributed Worker und eine produktionsreife externe Queue. Für eine öffentliche Bereitstellung ist die App nicht ausgelegt. KI-Entwürfe können Fehler enthalten und sollten vor der Ausführung geprüft werden.
 
@@ -63,10 +84,10 @@ Dies ist ein funktionsfähiger lokaler Stand mit Orchestrierungskern (Parallelit
 
 ## Windows-Paket selbst bauen
 
-Portable ZIP auf jedem OS (Ergebnis `downloads/FlowTool-Windows-Portable.zip`): `python build_portable.py`.
+Normalerweise übernimmt das GitHub Actions (siehe oben). Lokal: portables ZIP auf jedem OS (Ergebnis `downloads/FlowTool-Windows-Portable.zip`): `python build_portable.py`.
 
 Exe-Variante: Auf einem Windows-Rechner mit Python 3.10+ `python -m pip install -r requirements-build.txt` und danach `python build_windows.py` ausführen. Das Ergebnis liegt unter `downloads/FlowTool-Windows.zip`. PyInstaller bündelt Python, den lokalen Server und die Weboberfläche.
 
 ## Struktur
 
-`app.py` – Server, Datenhaltung, KI-Entwurf und Ausführung; `desktop.py` – Windows-Starter; `web/` – Frontend; `installer/` – Installation; `tests/` – Kern- und API-Tests; `PLAN.md` – Rollen und Ausbauplan.
+`app.py` – Server, Datenhaltung, Export/Import, KI-Entwurf und Ausführung; `desktop.py` – Windows-Starter; `web/` – Frontend; `installer/` – Installation; `tests/` – Kern- und API-Tests; `.github/workflows/` – Tests, Paket-Build und Release; `PLAN.md` – Rollen und Ausbauplan.
