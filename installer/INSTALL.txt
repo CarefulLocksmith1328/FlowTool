@@ -12,6 +12,10 @@ Flows liegen unter %LOCALAPPDATA%\FlowTool und bleiben bei einer Aktualisierung
 erhalten. Fuer Python-Skript-Knoten wird Python separat benoetigt; Git-, Docker-
 und JavaScript-Knoten brauchen ihre jeweiligen Programme.
 
+Sicherung/Umzug: In der Seitenleiste neben "Deine Flows" auf das Pfeil-Symbol
+klicken, um alle Flows als Paket zu exportieren; mit "Import" im Editor wieder
+einlesen.
+
 Zum Entfernen FlowTool schliessen, %LOCALAPPDATA%\Programs\FlowTool sowie die
 beiden Verknuepfungen loeschen. Eigene Flows koennen separat aus
 %LOCALAPPDATA%\FlowTool gesichert oder geloescht werden.

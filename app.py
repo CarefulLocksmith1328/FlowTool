@@ -25,6 +25,8 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+__version__ = "1.2.0"
+
 ROOT = Path(__file__).resolve().parent
 DATA = (Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "FlowTool"
         if os.name == "nt" and getattr(sys, "frozen", False) else ROOT / "data")
@@ -41,6 +43,9 @@ MAX_PARALLEL_NODES = 8
 SUBFLOW_MAX_DEPTH = 5
 MAX_VERSIONS = 50
 MAX_STEP_CHARS = 100_000
+EXPORT_FORMAT = "flowtool-export"
+EXPORT_VERSION = 1
+MAX_IMPORT_FLOWS = 200
 UI_CREDENTIALS = set()
 ENV_PREFIX = "FLOW_"
 EXPR = re.compile(r"{{\s*([^{}]+?)\s*}}")
@@ -188,6 +193,74 @@ def list_flows():
     with database() as db:
         rows = db.execute("SELECT id,name,body,updated FROM flows ORDER BY updated DESC").fetchall()
     return [{"id": r["id"], "name": r["name"], "enabled": json.loads(r["body"]).get("enabled", False), "updated": r["updated"]} for r in rows]
+
+
+def export_flows(ids=None, include_tokens=False):
+    """Alle (oder ausgewählte) Flows als portables Paket. Webhook-Token werden standardmäßig entfernt."""
+    with database() as db:
+        rows = db.execute("SELECT body FROM flows ORDER BY name COLLATE NOCASE").fetchall()
+    wanted = set(ids) if ids else None
+    flows = []
+    for row in rows:
+        flow = json.loads(row["body"])
+        if wanted is not None and flow.get("id") not in wanted:
+            continue
+        if not include_tokens:
+            for node in flow.get("nodes", []):
+                if node.get("type") == "webhook" and isinstance(node.get("config"), dict):
+                    node["config"].pop("token", None)
+        flows.append(flow)
+    return {"format": EXPORT_FORMAT, "version": EXPORT_VERSION, "app": "FlowTool", "app_version": __version__,
+            "exported": now(), "includes_tokens": bool(include_tokens), "flows": flows}
+
+
+def import_flows(data):
+    """Importiert ein Export-Paket, eine Liste oder einen einzelnen Flow.
+
+    Jeder Flow erhält eine neue ID, wird deaktiviert importiert und bekommt neue Webhook-Token.
+    Subflow-Verweise innerhalb des Pakets werden auf die neuen IDs umgeschrieben. Es wird
+    alles oder nichts gespeichert: Ist ein Flow ungültig, wird keiner übernommen.
+    """
+    if isinstance(data, dict) and "flows" in data:
+        if data.get("format", EXPORT_FORMAT) != EXPORT_FORMAT:
+            raise ValueError("Unbekanntes Exportformat")
+        if int(data.get("version") or 1) > EXPORT_VERSION:
+            raise ValueError("Export stammt aus einer neueren FlowTool-Version; bitte FlowTool aktualisieren")
+        items = data["flows"]
+    elif isinstance(data, dict) and "nodes" in data:
+        items = [data]
+    else:
+        items = data
+    if not isinstance(items, list) or not items:
+        raise ValueError("Keine Flows im Import gefunden")
+    if len(items) > MAX_IMPORT_FLOWS:
+        raise ValueError(f"Zu viele Flows in einem Import (max. {MAX_IMPORT_FLOWS})")
+    items = json.loads(json.dumps(items))
+    mapping = {}
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError("Ungültiger Flow im Import")
+        new_id = uid()
+        if item.get("id"):
+            mapping[str(item["id"])] = new_id
+        item["_new_id"] = new_id
+    prepared = []
+    for index, item in enumerate(items, 1):
+        item["id"] = item.pop("_new_id")
+        item["enabled"] = False
+        for node in item.get("nodes") or []:
+            config = node.get("config") if isinstance(node, dict) else None
+            if not isinstance(config, dict):
+                continue
+            if node.get("type") == "webhook":
+                config.pop("token", None)
+            if node.get("type") == "subflow" and str(config.get("flow_id") or "") in mapping:
+                config["flow_id"] = mapping[str(config["flow_id"])]
+        try:
+            prepared.append(validate_flow(item))
+        except ValueError as error:
+            raise ValueError(f"Flow {index} ({str(item.get('name') or 'ohne Namen')[:60]}): {error}") from None
+    return [{"id": f["id"], "name": f["name"]} for f in (save_flow(f) for f in prepared)]
 
 
 def cron_field(expr, low, high):
@@ -905,7 +978,11 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/") and not self.secure():
                 return
             if path == "/api/meta":
-                return self.reply(200, {"desktop_mode": DESKTOP_MODE})
+                return self.reply(200, {"desktop_mode": DESKTOP_MODE, "version": __version__})
+            if path == "/api/export":
+                query = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+                ids = [i for i in ",".join(query.get("ids", [])).split(",") if i]
+                return self.reply(200, export_flows(ids or None, query.get("tokens", ["0"])[0] == "1"))
             if path == "/api/flows":
                 return self.reply(200, list_flows())
             if path.startswith("/api/flows/") and path.endswith("/versions"):
@@ -978,6 +1055,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.reply(200, restore_version(parts[3], parts[5]))
             if path == "/api/flows":
                 return self.reply(200, save_flow(self.body()))
+            if path == "/api/import":
+                return self.reply(200, {"imported": import_flows(self.body())})
             if path == "/api/test-node":
                 data = self.body()
                 node = data.get("node")
@@ -1045,8 +1124,24 @@ class Handler(BaseHTTPRequestHandler):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=PORT)
+    parser.add_argument("--export", metavar="DATEI", help="alle Flows als JSON-Paket exportieren und beenden ('-' = stdout)")
+    parser.add_argument("--with-tokens", action="store_true", help="beim Export Webhook-Token mitschreiben (vertraulich behandeln)")
+    parser.add_argument("--import", dest="import_file", metavar="DATEI", help="Flows aus einer Export-Datei importieren und beenden")
+    parser.add_argument("--version", action="version", version=f"FlowTool {__version__}")
     args = parser.parse_args()
     connect().close()
+    if args.export:
+        text = json.dumps(export_flows(include_tokens=args.with_tokens), ensure_ascii=False, indent=2)
+        if args.export == "-":
+            print(text)
+        else:
+            Path(args.export).write_text(text, encoding="utf-8")
+            print(f"Exportiert: {args.export}")
+        return
+    if args.import_file:
+        for item in import_flows(json.loads(Path(args.import_file).read_text(encoding="utf-8"))):
+            print(f"Importiert (deaktiviert): {item['name']} -> {item['id']}")
+        return
     reap_orphaned_runs()
     stop = threading.Event()
     threading.Thread(target=scheduler, args=(stop,), daemon=True).start()
